@@ -1,25 +1,27 @@
 use clap::{ArgAction, CommandFactory, Parser};
 use colored::Colorize;
 use dpdm::config::{load_config, Config};
-use dpdm::parser::parser::{glob_files, parse_dependency_tree};
-use dpdm::parser::types::{IsModule, ParseOptions, Progress};
+use dpdm::parser::consts::DependencyKind;
+use dpdm::parser::parser::{glob_files, parse_dependency_tree_sync};
+use dpdm::parser::types::{DependencyTree, IsModule, ParseOptions, Progress, SymbolTree};
 use dpdm::utils;
+use dpdm::utils::fs_cache::{EntryKind, FsCache};
 use dpdm::utils::options::normalize_ext_list;
-use dpdm::utils::path::{join_paths, relative_path};
+use dpdm::utils::path::{join_paths, normalize_slashes, relative_path};
 use dpdm::utils::pretty::pretty_tree;
-use dpdm::utils::resolver::simple_resolver;
+use dpdm::utils::progress::default_progress_enabled;
 use dpdm::utils::shorten::shorten_path;
 use dpdm::utils::tree::{
-    group_circulars_by_package, group_dependency_tree_by_package, group_entries_by_package,
-    parse_circular, parse_warnings, unique_circulars, SkippedImport, WarningOptions,
+    group_circulars_by_package_cached, group_dependency_tree_by_package_cached,
+    group_entries_by_package_cached, parse_circular_ref, parse_warnings, unique_circulars,
+    PackageNameCache, SkippedImport, WarningOptions,
 };
 use regex::Regex;
-use serde_json::json;
-use spinoff::{spinners, Color, Spinner};
 use std::collections::HashSet;
 use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 #[derive(Parser, Debug)]
 #[clap(
@@ -103,11 +105,11 @@ struct Args {
     #[arg(long)]
     exit_code: Option<String>,
 
-    /// Show progress bar
+    /// Show progress bar (default: enabled in interactive TTY outside CI)
     #[arg(long, action = ArgAction::SetTrue, overrides_with = "no_progress")]
     progress: bool,
 
-    /// Do not show progress bar (default for maximum speed in dpdm-fast)
+    /// Do not show progress bar
     #[arg(long, action = ArgAction::SetTrue, overrides_with = "progress")]
     no_progress: bool,
 
@@ -134,6 +136,255 @@ struct Args {
     /// Print dependencies and circulars grouped by nearest package.json
     #[arg(long, action = ArgAction::SetTrue)]
     group_by_package: bool,
+}
+
+#[inline]
+fn push_json_str(buf: &mut Vec<u8>, s: &str) {
+    buf.push(b'"');
+    let bytes = s.as_bytes();
+    let mut last = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'"' || b == b'\\' || b < 0x20 {
+            if i > last {
+                buf.extend_from_slice(&bytes[last..i]);
+            }
+            match b {
+                b'"' => buf.extend_from_slice(b"\\\""),
+                b'\\' => buf.extend_from_slice(b"\\\\"),
+                b'\n' => buf.extend_from_slice(b"\\n"),
+                b'\r' => buf.extend_from_slice(b"\\r"),
+                b'\t' => buf.extend_from_slice(b"\\t"),
+                0x08 => buf.extend_from_slice(b"\\b"),
+                0x0c => buf.extend_from_slice(b"\\f"),
+                other => {
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    buf.extend_from_slice(&[
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        HEX[(other >> 4) as usize],
+                        HEX[(other & 0xf) as usize],
+                    ]);
+                }
+            }
+            last = i + 1;
+        }
+    }
+    if last < bytes.len() {
+        buf.extend_from_slice(&bytes[last..]);
+    }
+    buf.push(b'"');
+}
+
+#[inline]
+fn push_usize(buf: &mut Vec<u8>, mut n: usize) {
+    if n == 0 {
+        buf.push(b'0');
+        return;
+    }
+    let mut tmp = [0u8; 20];
+    let mut idx = 20;
+    while n > 0 {
+        idx -= 1;
+        tmp[idx] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    buf.extend_from_slice(&tmp[idx..]);
+}
+
+#[inline]
+fn kind_str(kind: &DependencyKind) -> &'static str {
+    match kind {
+        DependencyKind::CommonJS => "CommonJS",
+        DependencyKind::StaticImport => "StaticImport",
+        DependencyKind::DynamicImport => "DynamicImport",
+        DependencyKind::StaticExport => "StaticExport",
+    }
+}
+
+/// Fast single-buffer pretty JSON writer producing byte-exact deterministic JSON.
+fn write_output_json(
+    path: &Path,
+    entries: &[String],
+    tree: &DependencyTree,
+    circulars: &[Vec<String>],
+    symbol_tree: Option<&SymbolTree>,
+) -> io::Result<()> {
+    let est_cap = tree.len() * 320 + symbol_tree.map(|s| s.len() * 512).unwrap_or(0) + 1024;
+    let mut buf: Vec<u8> = Vec::with_capacity(est_cap);
+
+    buf.extend_from_slice(b"{\n  \"circulars\": ");
+    if circulars.is_empty() {
+        buf.extend_from_slice(b"[]");
+    } else {
+        buf.extend_from_slice(b"[\n");
+        for (ci, cycle) in circulars.iter().enumerate() {
+            if ci > 0 {
+                buf.extend_from_slice(b",\n");
+            }
+            if cycle.is_empty() {
+                buf.extend_from_slice(b"    []");
+            } else {
+                buf.extend_from_slice(b"    [\n");
+                for (i, item) in cycle.iter().enumerate() {
+                    if i > 0 {
+                        buf.extend_from_slice(b",\n");
+                    }
+                    buf.extend_from_slice(b"      ");
+                    push_json_str(&mut buf, item);
+                }
+                buf.extend_from_slice(b"\n    ]");
+            }
+        }
+        buf.extend_from_slice(b"\n  ]");
+    }
+
+    buf.extend_from_slice(b",\n  \"entries\": ");
+    if entries.is_empty() {
+        buf.extend_from_slice(b"[]");
+    } else {
+        buf.extend_from_slice(b"[\n");
+        for (i, entry) in entries.iter().enumerate() {
+            if i > 0 {
+                buf.extend_from_slice(b",\n");
+            }
+            buf.extend_from_slice(b"    ");
+            push_json_str(&mut buf, entry);
+        }
+        buf.extend_from_slice(b"\n  ]");
+    }
+
+    if let Some(sym_tree) = symbol_tree {
+        buf.extend_from_slice(b",\n  \"symbol\": ");
+        if sym_tree.is_empty() {
+            buf.extend_from_slice(b"{}");
+        } else {
+            let mut sym_keys: Vec<&str> = sym_tree.keys().map(|s| s.as_str()).collect();
+            sym_keys.sort_unstable();
+            buf.extend_from_slice(b"{\n");
+            for (ki, k) in sym_keys.iter().enumerate() {
+                if ki > 0 {
+                    buf.extend_from_slice(b",\n");
+                }
+                buf.extend_from_slice(b"    ");
+                push_json_str(&mut buf, k);
+                buf.extend_from_slice(b": ");
+                match sym_tree[*k].as_ref() {
+                    None => buf.extend_from_slice(b"null"),
+                    Some(node) => {
+                        buf.extend_from_slice(b"{\n      \"exports\": ");
+                        if node.exports.is_empty() {
+                            buf.extend_from_slice(b"[]");
+                        } else {
+                            buf.extend_from_slice(b"[\n");
+                            for (ei, exp) in node.exports.iter().enumerate() {
+                                if ei > 0 {
+                                    buf.extend_from_slice(b",\n");
+                                }
+                                buf.extend_from_slice(b"        {\n          \"depends_on\": ");
+                                if exp.depends_on.is_empty() {
+                                    buf.extend_from_slice(b"[]");
+                                } else {
+                                    buf.extend_from_slice(b"[\n");
+                                    for (di, &dep_id) in exp.depends_on.iter().enumerate() {
+                                        if di > 0 {
+                                            buf.extend_from_slice(b",\n");
+                                        }
+                                        buf.extend_from_slice(b"            ");
+                                        push_usize(&mut buf, dep_id);
+                                    }
+                                    buf.extend_from_slice(b"\n          ]");
+                                }
+                                buf.extend_from_slice(b",\n          \"exported\": ");
+                                push_json_str(&mut buf, &exp.exported);
+                                buf.extend_from_slice(b",\n          \"local\": ");
+                                push_json_str(&mut buf, &exp.local);
+                                buf.extend_from_slice(b",\n          \"reexport_source\": ");
+                                match &exp.reexport_source {
+                                    Some(src) => push_json_str(&mut buf, src),
+                                    None => buf.extend_from_slice(b"null"),
+                                }
+                                buf.extend_from_slice(b"\n        }");
+                            }
+                            buf.extend_from_slice(b"\n      ]");
+                        }
+                        buf.extend_from_slice(b",\n      \"imports\": ");
+                        if node.imports.is_empty() {
+                            buf.extend_from_slice(b"[]");
+                        } else {
+                            buf.extend_from_slice(b"[\n");
+                            for (ii, imp) in node.imports.iter().enumerate() {
+                                if ii > 0 {
+                                    buf.extend_from_slice(b",\n");
+                                }
+                                buf.extend_from_slice(b"        {\n          \"id\": ");
+                                push_usize(&mut buf, imp.id);
+                                buf.extend_from_slice(b",\n          \"imported\": ");
+                                push_json_str(&mut buf, &imp.imported);
+                                buf.extend_from_slice(b",\n          \"local\": ");
+                                push_json_str(&mut buf, &imp.local);
+                                buf.extend_from_slice(b",\n          \"source\": ");
+                                push_json_str(&mut buf, &imp.source);
+                                buf.extend_from_slice(b"\n        }");
+                            }
+                            buf.extend_from_slice(b"\n      ]");
+                        }
+                        buf.extend_from_slice(b"\n    }");
+                    }
+                }
+            }
+            buf.extend_from_slice(b"\n  }");
+        }
+    }
+
+    buf.extend_from_slice(b",\n  \"tree\": ");
+    if tree.is_empty() {
+        buf.extend_from_slice(b"{}");
+    } else {
+        let mut keys: Vec<&str> = tree.keys().map(|s| s.as_str()).collect();
+        keys.sort_unstable();
+        buf.extend_from_slice(b"{\n");
+        for (ki, k) in keys.iter().enumerate() {
+            if ki > 0 {
+                buf.extend_from_slice(b",\n");
+            }
+            buf.extend_from_slice(b"    ");
+            push_json_str(&mut buf, k);
+            buf.extend_from_slice(b": ");
+            match tree[*k].as_ref() {
+                None => buf.extend_from_slice(b"null"),
+                Some(deps) if deps.is_empty() => buf.extend_from_slice(b"[]"),
+                Some(deps) => {
+                    buf.extend_from_slice(b"[\n");
+                    for (di, dep) in deps.iter().enumerate() {
+                        if di > 0 {
+                            buf.extend_from_slice(b",\n");
+                        }
+                        buf.extend_from_slice(b"      {\n        \"id\": ");
+                        match &dep.id {
+                            Some(id) => push_json_str(&mut buf, id),
+                            None => buf.extend_from_slice(b"null"),
+                        }
+                        buf.extend_from_slice(b",\n        \"issuer\": ");
+                        push_json_str(&mut buf, &dep.issuer);
+                        buf.extend_from_slice(b",\n        \"kind\": \"");
+                        buf.extend_from_slice(kind_str(&dep.kind).as_bytes());
+                        buf.extend_from_slice(b"\",\n        \"request\": ");
+                        push_json_str(&mut buf, &dep.request);
+                        buf.extend_from_slice(b"\n      }");
+                    }
+                    buf.extend_from_slice(b"\n    ]");
+                }
+            }
+        }
+        buf.extend_from_slice(b"\n  }");
+    }
+
+    buf.extend_from_slice(b"\n}");
+    let mut file = File::create(path)?;
+    file.write_all(&buf)?;
+    Ok(())
 }
 
 fn resolve_bool_flag(pos: bool, neg: bool, config_val: Option<bool>, default: bool) -> bool {
@@ -183,8 +434,86 @@ fn never_match_regex() -> Regex {
     Regex::new("a^").unwrap()
 }
 
-#[tokio::main]
-async fn main() {
+fn fast_glob_unused(pattern: &str, cwd: &Path, fs_cache: &FsCache) -> Vec<PathBuf> {
+    let normalized = normalize_slashes(pattern);
+    if let Some((prefix_raw, suffix_raw)) = normalized.split_once("/**/") {
+        if !prefix_raw.contains('*')
+            && !prefix_raw.contains('?')
+            && !prefix_raw.contains('[')
+            && !suffix_raw.contains('/')
+            && !suffix_raw.contains('?')
+            && !suffix_raw.contains('[')
+        {
+            if let Some(ext_filter) = suffix_raw.strip_prefix('*') {
+                let base_dir = if Path::new(prefix_raw).is_absolute() {
+                    PathBuf::from(prefix_raw)
+                } else {
+                    join_paths(&[cwd, Path::new(prefix_raw)])
+                };
+                if fs_cache.is_dir(&base_dir) {
+                    let mut out = Vec::new();
+                    let mut stack = vec![base_dir];
+                    while let Some(dir) = stack.pop() {
+                        let Some(entries) = fs_cache.get_dir(&dir) else {
+                            continue;
+                        };
+                        let canon_dir = entries.canonical_dir(&dir).unwrap_or(&dir);
+                        for (name, &kind) in &entries.entries {
+                            let Some(name_str) = name.to_str() else {
+                                continue;
+                            };
+                            match kind {
+                                EntryKind::Dir => {
+                                    stack.push(dir.join(name));
+                                }
+                                EntryKind::File => {
+                                    let matched = if ext_filter.is_empty() {
+                                        true
+                                    } else if ext_filter == ".*" {
+                                        name_str.contains('.')
+                                    } else {
+                                        name_str.ends_with(ext_filter)
+                                    };
+                                    if matched {
+                                        out.push(canon_dir.join(name));
+                                    }
+                                }
+                                EntryKind::Symlink => {
+                                    let full = dir.join(name);
+                                    if fs_cache.is_dir(&full) {
+                                        stack.push(full);
+                                    } else if fs_cache.is_file(&full) {
+                                        let matched = if ext_filter.is_empty() {
+                                            true
+                                        } else if ext_filter == ".*" {
+                                            name_str.contains('.')
+                                        } else {
+                                            name_str.ends_with(ext_filter)
+                                        };
+                                        if matched {
+                                            out.push(fs_cache.canonicalize(&full));
+                                        }
+                                    }
+                                }
+                                EntryKind::Other => {}
+                            }
+                        }
+                    }
+                    return out;
+                }
+            }
+        }
+    }
+
+    glob_files(pattern, cwd)
+        .into_iter()
+        .map(|p| fs_cache.canonicalize(&p))
+        .collect()
+}
+
+fn main() {
+    let profile = std::env::var_os("DPDM_PROFILE").is_some();
+    let t_main = Instant::now();
     let args = Args::parse();
 
     let process_cwd = std::env::current_dir().unwrap_or_else(|e| {
@@ -286,11 +615,15 @@ async fn main() {
     };
     let context = context_path.to_string_lossy().into_owned();
 
-    // Defaults: tree/circular/warning = true; progress = false (dpdm-fast performance default)
     let show_tree = resolve_bool_flag(args.tree, args.no_tree, config.tree, true);
     let show_circular = resolve_bool_flag(args.circular, args.no_circular, config.circular, true);
     let show_warning = resolve_bool_flag(args.warning, args.no_warning, config.warning, true);
-    let show_progress = resolve_bool_flag(args.progress, args.no_progress, config.progress, false);
+    let show_progress = resolve_bool_flag(
+        args.progress,
+        args.no_progress,
+        config.progress,
+        default_progress_enabled(),
+    );
     let group_by_package = args.group_by_package || config.group_by_package.unwrap_or(false);
     let transform = args.transform || config.transform.unwrap_or(false);
     let symbol = args.symbol || config.symbol.unwrap_or(false);
@@ -423,21 +756,7 @@ async fn main() {
 
     let tsconfig = args.tsconfig.clone().or_else(|| config.tsconfig.clone());
 
-    let progress = if show_progress {
-        let spinner = Arc::new(Mutex::new(Spinner::new(
-            spinners::Dots,
-            "Start analyzing dependencies...",
-            Color::Green,
-        )));
-        Some(Progress {
-            total: Arc::new(Mutex::new(0)),
-            current: Arc::new(Mutex::new(String::new())),
-            ended: Arc::new(Mutex::new(0)),
-            spinner,
-        })
-    } else {
-        None
-    };
+    let progress = Progress::start(show_progress);
 
     let options = ParseOptions {
         cwd: cwd.clone(),
@@ -451,80 +770,65 @@ async fn main() {
         symbol,
         skip_dynamic_imports: skip_dynamic_imports.as_deref() == Some("tree"),
         is_module: IsModule::Unknown,
-        progress: progress.clone(),
+        progress: Some(progress.clone()),
     };
 
-    let (dependency_tree, symbol_tree) = parse_dependency_tree(&files, &options).await;
+    let t_before_parse = t_main.elapsed();
+    let parse_res = parse_dependency_tree_sync(&files, &options);
+    let t_after_parse = t_main.elapsed();
 
-    if let Some(ref p) = progress {
-        p.spinner.lock().unwrap().stop();
-    }
+    let dependency_tree: DependencyTree = parse_res.tree;
+    let symbol_tree: SymbolTree = parse_res.symbol_tree;
+    let entries: Vec<String> = parse_res.entries;
+    let fs_cache = parse_res.fs_cache;
 
-    if utils::tree::is_empty(&dependency_tree) {
-        println!("\nNo entry files were matched.");
+    if dependency_tree.is_empty() {
+        progress.fail("No entry files were matched.");
         std::process::exit(1);
     }
 
-    let displayed_tree = if group_by_package {
-        group_dependency_tree_by_package(&dependency_tree, &context)
+    progress.succeed_analyze_done();
+
+    let mut pkg_cache = PackageNameCache::new(&fs_cache);
+    let grouped_tree_opt = if group_by_package {
+        Some(group_dependency_tree_by_package_cached(
+            &dependency_tree,
+            &context,
+            &mut pkg_cache,
+        ))
     } else {
-        dependency_tree.clone()
+        None
     };
+    let displayed_tree: &DependencyTree = grouped_tree_opt.as_ref().unwrap_or(&dependency_tree);
 
     let skip_dyn_circular = skip_dynamic_imports.as_deref() == Some("circular");
     let circulars: Vec<Vec<String>> = if show_circular || output.is_some() || !exit_codes.is_empty()
     {
         if group_by_package {
-            let mut combined = parse_circular(
-                &mut displayed_tree.clone(),
-                skip_dyn_circular,
-                &skipped_imports,
-            );
-            let file_circulars = parse_circular(
-                &mut dependency_tree.clone(),
-                skip_dyn_circular,
-                &skipped_imports,
-            );
-            combined.extend(group_circulars_by_package(&file_circulars, &context));
+            let mut combined =
+                parse_circular_ref(displayed_tree, skip_dyn_circular, &skipped_imports);
+            let file_circulars =
+                parse_circular_ref(&dependency_tree, skip_dyn_circular, &skipped_imports);
+            combined.extend(group_circulars_by_package_cached(
+                &file_circulars,
+                &context,
+                &mut pkg_cache,
+            ));
             unique_circulars(combined)
         } else {
-            parse_circular(
-                &mut displayed_tree.clone(),
-                skip_dyn_circular,
-                &skipped_imports,
-            )
+            parse_circular_ref(displayed_tree, skip_dyn_circular, &skipped_imports)
         }
     } else {
         vec![]
     };
+    let t_after_circ = t_main.elapsed();
+
+    let stdout = io::stdout();
+    let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
 
     if output.is_some() || show_tree {
-        let mut raw_entries: Vec<PathBuf> = Vec::new();
-        for g in &files {
-            raw_entries.extend(glob_files(g, &cwd_path));
-        }
-
-        let entries: Vec<String> = futures::future::join_all(raw_entries.into_iter().map(|name| {
-            let cwd_clone = cwd.clone();
-            let context_clone = context.clone();
-            let extensions_clone = options.extensions.clone();
-            let full_name = name.to_string_lossy().into_owned();
-            async move {
-                let resolved = simple_resolver(&cwd_clone, &full_name, &extensions_clone, None)
-                    .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or(full_name);
-                let canonical = fs::canonicalize(&resolved)
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or(resolved);
-                shorten_path(&canonical, &context_clone)
-            }
-        }))
-        .await;
-
-        let displayed_entries = if group_by_package {
-            group_entries_by_package(&entries, &context)
+        let displayed_entries: Vec<String> = if group_by_package {
+            group_entries_by_package_cached(&entries, &context, &mut pkg_cache)
         } else {
             entries
         };
@@ -538,20 +842,19 @@ async fn main() {
             if let Some(parent) = resolved_out.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            let file = File::create(&resolved_out).expect("Failed to create output file");
-            let mut data = json!({
-                "entries": displayed_entries,
-                "tree": displayed_tree,
-                "circulars": circulars,
-            });
-            if symbol {
-                data["symbol"] = json!(symbol_tree);
-            }
-            serde_json::to_writer_pretty(file, &data).expect("Failed to write JSON");
+            write_output_json(
+                &resolved_out,
+                &displayed_entries,
+                displayed_tree,
+                &circulars,
+                if symbol { Some(&symbol_tree) } else { None },
+            )
+            .expect("Failed to write JSON");
         }
 
         if show_tree {
-            println!(
+            let _ = writeln!(
+                out,
                 "{}",
                 if group_by_package {
                     "• Package Dependencies Tree".bold()
@@ -559,10 +862,11 @@ async fn main() {
                     "• Dependencies Tree".bold()
                 }
             );
-            println!("{}", pretty_tree(&displayed_tree, &displayed_entries, ""));
-            println!();
+            let _ = writeln!(out, "{}", pretty_tree(displayed_tree, &displayed_entries, ""));
+            let _ = writeln!(out);
         }
     }
+    let t_after_json_tree = t_main.elapsed();
 
     let is_circular_empty = circulars.is_empty();
     if show_circular {
@@ -571,48 +875,46 @@ async fn main() {
         } else {
             "• Circular Dependencies"
         };
-        println!(
+        let _ = writeln!(
+            out,
             "{}",
             title
                 .bold()
                 .color(if is_circular_empty { "green" } else { "red" })
         );
         if is_circular_empty {
-            println!("🚀 No circular dependencies found.");
+            let _ = writeln!(out, "🚀 No circular dependencies found.");
         } else {
-            println!("{}", utils::pretty::pretty_circular(&circulars, "  "));
+            let _ = writeln!(out, "{}", utils::pretty::pretty_circular(&circulars, "  "));
         }
     }
 
     if show_warning {
-        println!("\n{}", "• Warnings".bold().yellow());
-        println!(
+        let _ = writeln!(out, "\n{}", "• Warnings".bold().yellow());
+        let _ = writeln!(
+            out,
             "{}",
             utils::pretty::pretty_warning(&parse_warnings(&dependency_tree, &warning_options), "  ")
         );
     }
 
     if let Some(detect_unused) = detect_unused_files_from {
-        let all_files = glob_files(&detect_unused, &cwd_path);
-        let short_all_files: Vec<String> = all_files
-            .iter()
-            .map(|v| {
-                let canonical = fs::canonicalize(v).unwrap_or_else(|_| v.clone());
-                shorten_path(&canonical.to_string_lossy(), &context)
-            })
-            .collect();
-        let mut unused_files: Vec<String> = short_all_files
+        let all_files = fast_glob_unused(&detect_unused, &cwd_path, &fs_cache);
+        let total_count = all_files.len();
+        let mut unused_files: Vec<String> = all_files
             .into_iter()
+            .map(|v| shorten_path(&v.to_string_lossy(), &context))
             .filter(|v| !dependency_tree.contains_key(v))
             .collect();
-        unused_files.sort();
-        println!("{}", "• Unused files".bold().cyan());
+        unused_files.sort_unstable();
+        let _ = writeln!(out, "{}", "• Unused files".bold().cyan());
         if unused_files.is_empty() {
-            println!(
+            let _ = writeln!(
+                out,
                 "{}",
                 format!(
                     "  ✅ Congratulations, no unused file was found in your project. (total: {}, used: {})",
-                    all_files.len(),
+                    total_count,
                     dependency_tree.len()
                 )
                 .bold()
@@ -621,9 +923,24 @@ async fn main() {
         } else {
             let len = unused_files.len().to_string().len();
             for (i, f) in unused_files.iter().enumerate() {
-                println!("{:0width$}) {}", i, f, width = len);
+                let _ = writeln!(out, "{:0width$}) {}", i, f, width = len);
             }
         }
+    }
+
+    let _ = out.flush();
+
+    if profile {
+        let t_end = t_main.elapsed();
+        eprintln!(
+            "[DPDM_MAIN] total={:.2}ms cli_cfg={:.2}ms parse={:.2}ms group+circ={:.2}ms json+tree={:.2}ms rest={:.2}ms",
+            t_end.as_secs_f64() * 1000.0,
+            t_before_parse.as_secs_f64() * 1000.0,
+            (t_after_parse - t_before_parse).as_secs_f64() * 1000.0,
+            (t_after_circ - t_after_parse).as_secs_f64() * 1000.0,
+            (t_after_json_tree - t_after_circ).as_secs_f64() * 1000.0,
+            (t_end - t_after_json_tree).as_secs_f64() * 1000.0,
+        );
     }
 
     for (label, code) in exit_codes {
@@ -631,6 +948,4 @@ async fn main() {
             std::process::exit(code);
         }
     }
-
-    println!("Analyze done!");
 }

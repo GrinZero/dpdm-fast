@@ -9,7 +9,7 @@
 //! // → Ok("/other/path/node_modules/abc/index.js")
 //! ```
 
-use super::node_builtins::BUILTINS;
+use super::node_builtins::is_builtin;
 use dashmap::DashMap;
 use lazy_static::lazy_static;
 use serde_json::Value;
@@ -419,38 +419,29 @@ impl Resolver {
         Err(Error::IOError(IOError::new(IOErrorKind::NotFound, "Not Found")).into())
     }
 
-    /// Resolve by walking up node_modules folders.
+    /// Resolve by walking up node_modules folders without cloning the Resolver cache.
     fn resolve_node_modules(&self, target: &str) -> Result<PathBuf, InternalError> {
-        let basedir = self.get_basedir()?;
-        let node_modules = basedir.join("node_modules");
-
-        if let Some(cached) = self.cache.get(&node_modules) {
-            let cached_path = cached.clone();
-            match cached_path {
-                Some(cached_path) => return Ok(cached_path),
-                None => (),
-            }
-        }
-
-        if node_modules.is_dir() {
-            let path = node_modules.join(target);
-            let result = self
-                .resolve_as_file(&path)
-                .or_else(|_| self.resolve_as_directory(&path));
-            match result {
-                Ok(path) => {
-                    self.cache.insert(node_modules.clone(), Some(path.clone()));
-                    return Ok(path);
+        let mut basedir = self.get_basedir()?;
+        loop {
+            let node_modules = basedir.join("node_modules");
+            if node_modules.is_dir() {
+                let path = node_modules.join(target);
+                let result = self
+                    .resolve_as_file(&path)
+                    .or_else(|_| self.resolve_as_directory(&path));
+                if let Ok(found) = result {
+                    return Ok(found);
                 }
-                Err(_) => (),
             }
-        }
 
-        match basedir.parent() {
-            Some(parent) => self
-                .with_basedir(parent.to_path_buf())
-                .resolve_node_modules(target),
-            None => Err(Error::IOError(IOError::new(IOErrorKind::NotFound, "Not Found")).into()),
+            match basedir.parent() {
+                Some(parent) if parent != basedir => basedir = parent,
+                _ => {
+                    return Err(
+                        Error::IOError(IOError::new(IOErrorKind::NotFound, "Not Found")).into(),
+                    );
+                }
+            }
         }
     }
 }
@@ -499,23 +490,23 @@ where
 }
 
 /// Check if a string references a core module, such as "events".
+#[inline]
 pub fn is_core_module(target: &str) -> bool {
-    BUILTINS.iter().any(|builtin| builtin == &target)
+    is_builtin(target)
 }
 
 /// Resolve a node.js module path relative to the current working directory.
 /// Returns the absolute path to the module, or an error.
-///
-/// ```rust
-/// match resolve("./lib") {
-///     Ok(path) => println!("Path is: {:?}", path),
-///     Err(err) => panic!("Failed: {:?}", err),
-/// }
-/// ```
 pub fn resolve(target: &str) -> Result<PathBuf, Error> {
     let key = target.to_string();
     if let Some(cached) = CACHE.get(&key) {
-        return Ok(cached.clone().unwrap());
+        return match cached.value() {
+            Some(p) => Ok(p.clone()),
+            None => Err(Error::IOError(IOError::new(
+                IOErrorKind::NotFound,
+                "Not Found",
+            ))),
+        };
     }
 
     let result: Result<PathBuf, Error> = Resolver::default()
@@ -527,23 +518,25 @@ pub fn resolve(target: &str) -> Result<PathBuf, Error> {
             CACHE.insert(key, Some(path.clone()));
             Ok(path)
         }
-        Err(err) => Err(err),
+        Err(err) => {
+            CACHE.insert(key, None);
+            Err(err)
+        }
     }
 }
 
 /// Resolve a node.js module path relative to `basedir`.
 /// Returns the absolute path to the module, or an error.
-///
-/// ```rust
-/// match resolve_from("./index.js", env::current_dir().unwrap()) {
-///     Ok(path) => println!("Path is: {:?}", path),
-///     Err(err) => panic!("Failed: {:?}", err),
-/// }
-/// ```
 pub fn resolve_from(target: &str, basedir: PathBuf) -> Result<PathBuf, Error> {
-    let key = format!("{}|{}", target, basedir.to_str().unwrap());
+    let key = format!("{}|{}", target, basedir.to_string_lossy());
     if let Some(cached) = CACHE.get(&key) {
-        return Ok(cached.clone().unwrap());
+        return match cached.value() {
+            Some(p) => Ok(p.clone()),
+            None => Err(Error::IOError(IOError::new(
+                IOErrorKind::NotFound,
+                "Not Found",
+            ))),
+        };
     }
 
     let result: Result<PathBuf, Error> = Resolver::default().with_basedir(basedir).resolve(target);
@@ -553,7 +546,10 @@ pub fn resolve_from(target: &str, basedir: PathBuf) -> Result<PathBuf, Error> {
             CACHE.insert(key, Some(path.clone()));
             Ok(path)
         }
-        Err(err) => Err(err),
+        Err(err) => {
+            CACHE.insert(key, None);
+            Err(err)
+        }
     }
 }
 

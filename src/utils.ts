@@ -112,6 +112,76 @@ export type Resolver = (
   extensions: string[],
 ) => Promise<string | null>;
 
+export function createCachedSimpleResolver(): Resolver {
+  const statCache = new Map<string, 'file' | 'dir' | 'none'>();
+  const pkgCache = new Map<string, any>();
+
+  async function statKind(p: string): Promise<'file' | 'dir' | 'none'> {
+    const cached = statCache.get(p);
+    if (cached !== void 0) {
+      return cached;
+    }
+    try {
+      const stat = await fs.stat(p);
+      const kind = stat.isFile() ? 'file' : stat.isDirectory() ? 'dir' : 'none';
+      statCache.set(p, kind);
+      return kind;
+    } catch {
+      statCache.set(p, 'none');
+      return 'none';
+    }
+  }
+
+  async function cachedAppendSuffix(
+    request: string,
+    extensions: string[],
+  ): Promise<string | null> {
+    for (let i = 0; i < extensions.length; i++) {
+      const candidate = request + extensions[i];
+      if ((await statKind(candidate)) === 'file') {
+        return candidate;
+      }
+    }
+    if ((await statKind(request)) === 'dir') {
+      return cachedAppendSuffix(path.join(request, 'index'), extensions);
+    }
+    return null;
+  }
+
+  return async (context: string, request: string, extensions: string[]) => {
+    if (path.isAbsolute(request)) {
+      return cachedAppendSuffix(request, extensions);
+    }
+    if (request.charCodeAt(0) === 46 /* '.' */) {
+      return cachedAppendSuffix(path.join(context, request), extensions);
+    }
+    if (allBuiltins.has(request)) {
+      return request;
+    }
+    const nodePath = { paths: [context] };
+    try {
+      const pkgPath = require.resolve(
+        path.join(request, 'package.json'),
+        nodePath,
+      );
+      let pkgJson = pkgCache.get(pkgPath);
+      if (pkgJson === void 0) {
+        pkgJson = await fs.readJSON(pkgPath);
+        pkgCache.set(pkgPath, pkgJson);
+      }
+      const id = path.join(
+        path.dirname(pkgPath),
+        pkgJson.module || pkgJson.main,
+      );
+      return cachedAppendSuffix(id, extensions);
+    } catch {}
+    try {
+      return require.resolve(request, nodePath);
+    } catch {}
+    return null;
+  };
+}
+
 export const simpleResolver: Resolver = async (
   context: string,
   request: string,
@@ -182,26 +252,42 @@ function getPackageNameFromPath(
   }
   const fullPath = path.isAbsolute(id) ? id : path.resolve(context, id);
   let current = path.extname(fullPath) ? path.dirname(fullPath) : fullPath;
+  const cachedImmediate = cache.get(current);
+  if (cachedImmediate !== void 0) {
+    return cachedImmediate;
+  }
   const root = path.parse(current).root;
+  const visited: string[] = [];
 
   while (true) {
     const cached = cache.get(current);
     if (cached !== void 0) {
+      for (let i = 0; i < visited.length; i++) {
+        cache.set(visited[i], cached);
+      }
       return cached;
     }
+    visited.push(current);
 
-    try {
-      const pkg = fs.readJSONSync(path.join(current, 'package.json'));
-      const name =
-        typeof pkg.name === 'string' && pkg.name
-          ? pkg.name
-          : path.relative(context, current) || path.basename(current);
-      cache.set(current, name);
-      return name;
-    } catch {}
+    const pkgPath = path.join(current, 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      try {
+        const pkg = fs.readJSONSync(pkgPath);
+        const name =
+          typeof pkg.name === 'string' && pkg.name
+            ? pkg.name
+            : path.relative(context, current) || path.basename(current);
+        for (let i = 0; i < visited.length; i++) {
+          cache.set(visited[i], name);
+        }
+        return name;
+      } catch {}
+    }
 
     if (current === root) {
-      cache.set(current, null);
+      for (let i = 0; i < visited.length; i++) {
+        cache.set(visited[i], null);
+      }
       return null;
     }
     current = path.dirname(current);
@@ -331,34 +417,49 @@ export function parseCircular(
   skipImports: readonly SkippedImport[] = [],
 ): string[][] {
   const circulars: string[][] = [];
-  const skippedImports = createSkippedImportsRegExp(skipImports);
+  const hasSkipped = skipImports.length > 0;
+  const skippedImports = hasSkipped
+    ? createSkippedImportsRegExp(skipImports)
+    : null;
 
-  tree = { ...tree };
+  const visited = new Set<string>();
+  const inPath = new Map<string, number>();
+  const used: string[] = [];
 
-  function visit(id: string, used: string[]) {
-    const index = used.indexOf(id);
-    if (index > -1) {
+  function visit(id: string) {
+    const index = inPath.get(id);
+    if (index !== void 0) {
       circulars.push(used.slice(index));
-    } else if (tree[id]) {
-      used.push(id);
-      const deps = tree[id];
-      delete tree[id];
-      deps &&
-        deps.forEach((dep) => {
-          if (
-            dep.id &&
-            (!skipDynamicImports ||
-              dep.kind !== DependencyKind.DynamicImport) &&
-            !skippedImports.test(`${dep.issuer}:${dep.id}`)
-          ) {
-            visit(dep.id, used.slice());
-          }
-        });
+      return;
     }
+    if (visited.has(id)) {
+      return;
+    }
+    visited.add(id);
+    const deps = tree[id];
+    if (!deps) {
+      return;
+    }
+    inPath.set(id, used.length);
+    used.push(id);
+    for (let i = 0; i < deps.length; i++) {
+      const dep = deps[i];
+      if (
+        dep.id &&
+        (!skipDynamicImports || dep.kind !== DependencyKind.DynamicImport) &&
+        (!skippedImports || !skippedImports.test(`${dep.issuer}:${dep.id}`))
+      ) {
+        visit(dep.id);
+      }
+    }
+    used.pop();
+    inPath.delete(id);
   }
 
   for (const id in tree) {
-    visit(id, []);
+    if (!visited.has(id)) {
+      visit(id);
+    }
   }
   return circulars;
 }

@@ -1,10 +1,95 @@
 use std::path::{Component, Path, PathBuf};
 
+#[inline]
 pub fn normalize_slashes(input: &str) -> String {
-    input.replace('\\', "/")
+    if input.as_bytes().contains(&b'\\') {
+        input.replace('\\', "/")
+    } else {
+        input.to_string()
+    }
+}
+
+/// Fast lexical join of a normalized absolute Unix/slash path `base` and a relative/absolute `rel`.
+/// Falls back to `join_paths` for Windows prefixes or unusual paths.
+pub fn fast_join_path(base: &Path, rel: &str) -> PathBuf {
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() {
+        return join_paths(&[rel_path]);
+    }
+    if cfg!(unix) {
+        if let Some(base_str) = base.to_str() {
+            if base_str.starts_with('/') && !rel.as_bytes().contains(&b'\\') {
+                // Fast lexical resolution directly on bytes
+                let mut stack: Vec<&str> = Vec::with_capacity(16);
+                for seg in base_str.split('/') {
+                    if seg.is_empty() || seg == "." {
+                        continue;
+                    }
+                    if seg == ".." {
+                        stack.pop();
+                    } else {
+                        stack.push(seg);
+                    }
+                }
+                for seg in rel.split('/') {
+                    if seg.is_empty() || seg == "." {
+                        continue;
+                    }
+                    if seg == ".." {
+                        stack.pop();
+                    } else {
+                        stack.push(seg);
+                    }
+                }
+                let mut out = String::with_capacity(base_str.len() + rel.len() + 2);
+                out.push('/');
+                for (i, seg) in stack.iter().enumerate() {
+                    if i > 0 {
+                        out.push('/');
+                    }
+                    out.push_str(seg);
+                }
+                if rel.ends_with('/') && !out.ends_with('/') {
+                    out.push('/');
+                }
+                return PathBuf::from(out);
+            }
+        }
+    }
+    join_paths(&[base, rel_path])
+}
+
+/// Fast relative path when `from` and `to` are canonical Unix paths (no `.` / `..` / `\`).
+#[inline]
+pub fn fast_relative_canonical(from: &str, to: &str) -> Option<String> {
+    if cfg!(unix)
+        && from.starts_with('/')
+        && to.starts_with('/')
+        && !to.as_bytes().contains(&b'\\')
+        && !from.as_bytes().contains(&b'\\')
+    {
+        let from_trimmed = from.trim_end_matches('/');
+        if to == from_trimmed {
+            return Some(String::new());
+        }
+        if let Some(rest) = to.strip_prefix(from_trimmed) {
+            if let Some(sub) = rest.strip_prefix('/') {
+                if !sub.contains("/../") && !sub.contains("/./") && !sub.ends_with("/..") && !sub.ends_with("/.") {
+                    return Some(sub.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn relative_path<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> String {
+    if let (Some(f), Some(t)) = (from.as_ref().to_str(), to.as_ref().to_str()) {
+        if let Some(fast) = fast_relative_canonical(f, t) {
+            return fast;
+        }
+    }
+
     let from_norm = join_paths(&[from.as_ref()]);
     let to_norm = join_paths(&[to.as_ref()]);
 
@@ -23,7 +108,9 @@ pub fn relative_path<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> String {
         common += 1;
     }
 
-    let mut parts: Vec<String> = Vec::new();
+    let mut parts: Vec<String> = Vec::with_capacity(
+        (from_comps.len() - common) + (to_comps.len() - common),
+    );
     for comp in &from_comps[common..] {
         if matches!(comp, Component::Normal(_)) {
             parts.push("..".to_string());
@@ -97,29 +184,12 @@ mod tests {
         assert_eq!(full_path, PathBuf::from("/users/john/documents"));
     }
 
-    // #[test]
-    // fn test_extra_slashes() {
-    //     let paths_with_slashes = ["/users/", "/john/", "/documents/"];
-    //     let full_path_with_slashes = join_paths(&paths_with_slashes);
-    //     assert_eq!(
-    //         full_path_with_slashes,
-    //         PathBuf::from("/users/john/documents/")
-    //     );
-    // }
-
     #[test]
     fn test_relative_path() {
         let relative_paths = ["/users/john", "../documents"];
         let relative_path = join_paths(&relative_paths);
         assert_eq!(relative_path, PathBuf::from("/users/documents"));
     }
-
-    // #[test]
-    // fn test_absolute_path_resets() {
-    //     let paths = ["/users", "john", "/etc", "config"];
-    //     let full_path = join_paths(&paths);
-    //     assert_eq!(full_path, PathBuf::from("/users/john/etc/config"));
-    // }
 
     #[test]
     fn test_single_dot_is_ignored() {

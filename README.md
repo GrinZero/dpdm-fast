@@ -33,7 +33,7 @@
   - Supports symbol-level dependency analysis (`-S` / `--symbol`, `dpdm-fast` extension).
 - Supports `dpdm.config.ts` and JavaScript/JSON config files (`--config` / `defineConfig`).
 - Supports inline `// @dpdm-ignore` comments, `--skip-imports`, `--ignore-miss-warning`, `--ignore-skip-warning`, `--cwd`, and `--group-by-package`.
-- Fast: powered by `Rust` and `SWC` with `--no-progress` enabled by default for maximum speed (pass `--progress` to show a spinner).
+- Fast: powered by `Rust`, a zero-copy SIMD JS/TS/TSX scanner, directory-cached module resolution, and a lock-free upstream-aligned progress spinner (enabled automatically in interactive TTYs outside CI; pass `--no-progress` to disable).
 - Stable output: deterministic dependency analysis for TypeScript and JavaScript projects.
 
 ## Install
@@ -210,9 +210,9 @@ Options:
       --exit-code <EXIT_CODE>
           Exit with specified code (CASE:CODE, e.g. circular:1)
       --progress
-          Show progress bar
+          Show progress bar (default: enabled in interactive TTY outside CI)
       --no-progress
-          Do not show progress bar (default for maximum speed in dpdm-fast)
+          Do not show progress bar
       --detect-unused-files-from <DETECT_UNUSED_FILES_FROM>
           This file is a glob, used for finding unused files
   -d, --skip-dynamic-imports <SKIP_DYNAMIC_IMPORTS>

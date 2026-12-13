@@ -7,3 +7,5 @@ pub mod alias;
 pub mod pretty;
 pub mod json;
 pub mod tsconfig;
+pub mod fs_cache;
+pub mod progress;

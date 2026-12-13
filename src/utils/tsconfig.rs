@@ -1,42 +1,186 @@
+use crate::utils::alias::{CompiledAliasPattern, CompiledAliasTarget};
+use crate::utils::fs_cache::{DirEntries, FsCache};
 use crate::utils::json::strip_jsonc_comments;
-use crate::utils::path::join_paths;
+use crate::utils::path::{fast_join_path, join_paths};
 use dashmap::DashMap;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TsConfigProject {
     pub dir: PathBuf,
     pub base_url: Option<PathBuf>,
+    pub base_url_dir: Option<Arc<DirEntries>>,
     pub paths: Vec<(String, Vec<String>)>,
+    pub compiled_paths: Vec<(CompiledAliasPattern, Vec<CompiledAliasTarget>)>,
+    pub alias_root_path: PathBuf,
+    pub has_dot_alias: bool,
+    pub has_wildcard_start_alias: bool,
+    pub alias_first_byte_mask: [bool; 128],
 }
 
-impl TsConfigProject {
-    pub fn alias_root(&self) -> &Path {
-        self.base_url.as_deref().unwrap_or(&self.dir)
+impl std::fmt::Debug for TsConfigProject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TsConfigProject")
+            .field("dir", &self.dir)
+            .field("base_url", &self.base_url)
+            .field("paths", &self.paths)
+            .finish()
     }
 }
 
-#[derive(Debug, Default)]
+impl TsConfigProject {
+    fn from_raw(
+        dir: PathBuf,
+        base_url: Option<PathBuf>,
+        paths: Vec<(String, Vec<String>)>,
+        fs_cache: Option<&FsCache>,
+    ) -> Self {
+        let alias_root_path = base_url.clone().unwrap_or_else(|| dir.clone());
+        let base_url_dir = base_url
+            .as_ref()
+            .and_then(|bu| fs_cache.and_then(|fc| fc.get_dir(bu)));
+        let mut compiled_paths = Vec::with_capacity(paths.len());
+        let mut has_dot_alias = false;
+        let mut has_wildcard_start_alias = false;
+        let mut alias_first_byte_mask = [false; 128];
+
+        for (pattern, targets) in &paths {
+            let compiled_pat = CompiledAliasPattern::compile(pattern);
+            if compiled_pat.can_match_dot_relative() {
+                has_dot_alias = true;
+            }
+            match &compiled_pat {
+                CompiledAliasPattern::Exact(s) => {
+                    if let Some(&b) = s.as_bytes().first() {
+                        if (b as usize) < 128 {
+                            alias_first_byte_mask[b as usize] = true;
+                        } else {
+                            has_wildcard_start_alias = true;
+                        }
+                    } else {
+                        has_wildcard_start_alias = true;
+                    }
+                }
+                CompiledAliasPattern::PrefixSuffix { prefix, .. } => {
+                    if let Some(&b) = prefix.as_bytes().first() {
+                        if (b as usize) < 128 {
+                            alias_first_byte_mask[b as usize] = true;
+                        } else {
+                            has_wildcard_start_alias = true;
+                        }
+                    } else {
+                        has_wildcard_start_alias = true;
+                    }
+                }
+                CompiledAliasPattern::MultiWildcard(_) => {
+                    has_wildcard_start_alias = true;
+                }
+            }
+            let compiled_targets = targets
+                .iter()
+                .map(|t| CompiledAliasTarget::compile(t))
+                .collect();
+            compiled_paths.push((compiled_pat, compiled_targets));
+        }
+
+        Self {
+            dir,
+            base_url,
+            base_url_dir,
+            paths,
+            compiled_paths,
+            alias_root_path,
+            has_dot_alias,
+            has_wildcard_start_alias,
+            alias_first_byte_mask,
+        }
+    }
+
+    #[inline]
+    pub fn alias_root(&self) -> &Path {
+        &self.alias_root_path
+    }
+
+    #[inline]
+    pub fn may_match_any_alias(&self, request: &str) -> bool {
+        if self.compiled_paths.is_empty() {
+            return false;
+        }
+        if self.has_wildcard_start_alias {
+            return true;
+        }
+        match request.as_bytes().first() {
+            Some(&b) if (b as usize) < 128 => self.alias_first_byte_mask[b as usize],
+            Some(_) => true,
+            None => false,
+        }
+    }
+}
+
 pub struct TsConfigResolver {
     explicit_tsconfig: Option<PathBuf>,
-    project_cache: DashMap<PathBuf, Arc<Vec<TsConfigProject>>>,
-    nearest_cache: DashMap<PathBuf, Option<PathBuf>>,
+    fs_cache: Arc<FsCache>,
+    project_cache: DashMap<PathBuf, Arc<Vec<Arc<TsConfigProject>>>, FxBuildHasher>,
+    nearest_cache: DashMap<PathBuf, Option<PathBuf>, FxBuildHasher>,
+    context_project_cache: DashMap<PathBuf, Option<Arc<TsConfigProject>>, FxBuildHasher>,
+}
+
+impl Default for TsConfigResolver {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl std::fmt::Debug for TsConfigResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TsConfigResolver")
+            .field("explicit_tsconfig", &self.explicit_tsconfig)
+            .finish()
+    }
 }
 
 impl TsConfigResolver {
     pub fn new(explicit_tsconfig: Option<PathBuf>) -> Self {
-        Self {
-            explicit_tsconfig,
-            project_cache: DashMap::new(),
-            nearest_cache: DashMap::new(),
+        Self::with_fs_cache(explicit_tsconfig, Arc::new(FsCache::new()))
+    }
+
+    pub fn with_fs_cache(explicit_tsconfig: Option<PathBuf>, fs_cache: Arc<FsCache>) -> Self {
+        let canonical_explicit = explicit_tsconfig.map(|p| fs_cache.canonicalize(&p));
+        let resolver = Self {
+            explicit_tsconfig: canonical_explicit.clone(),
+            fs_cache,
+            project_cache: DashMap::with_hasher(FxBuildHasher),
+            nearest_cache: DashMap::with_hasher(FxBuildHasher),
+            context_project_cache: DashMap::with_capacity_and_hasher(64, FxBuildHasher),
+        };
+        if let Some(ref ts_path) = canonical_explicit {
+            let _ = resolver.get_or_load_projects(ts_path);
         }
+        resolver
+    }
+
+    #[inline]
+    pub fn resolve_project_arc(&self, context_dir: &Path) -> Option<Arc<TsConfigProject>> {
+        if let Some(cached) = self.context_project_cache.get(context_dir) {
+            return cached.value().clone();
+        }
+
+        let result = self.resolve_project_uncached(context_dir);
+        self.context_project_cache
+            .insert(context_dir.to_path_buf(), result.clone());
+        result
     }
 
     pub fn resolve_project_for_context(&self, context_dir: &Path) -> Option<TsConfigProject> {
+        self.resolve_project_arc(context_dir).map(|p| (*p).clone())
+    }
+
+    fn resolve_project_uncached(&self, context_dir: &Path) -> Option<Arc<TsConfigProject>> {
         let tsconfig_path = match &self.explicit_tsconfig {
             Some(p) => Some(p.clone()),
             None => self.find_nearest_tsconfig_cached(context_dir),
@@ -46,67 +190,137 @@ impl TsConfigResolver {
         if projects.is_empty() {
             return None;
         }
-        Some(find_project_for_context(&projects, context_dir).clone())
+        let canonical_ctx = self.fs_cache.canonicalize(context_dir);
+        let best = projects
+            .iter()
+            .filter(|p| canonical_ctx.starts_with(&p.dir))
+            .max_by_key(|p| p.dir.as_os_str().len())
+            .unwrap_or(&projects[0]);
+        Some(Arc::clone(best))
     }
 
     fn find_nearest_tsconfig_cached(&self, context_dir: &Path) -> Option<PathBuf> {
-        let key = join_paths(&[context_dir]);
-        if let Some(entry) = self.nearest_cache.get(&key) {
-            return entry.clone();
+        if let Some(entry) = self.nearest_cache.get(context_dir) {
+            return entry.value().clone();
         }
-        let found = find_nearest_tsconfig(&key);
-        self.nearest_cache.insert(key, found.clone());
+        let mut current = self.fs_cache.canonicalize(context_dir);
+        let mut visited: Vec<PathBuf> = Vec::new();
+        let found = loop {
+            if let Some(entry) = self.nearest_cache.get(&current) {
+                break entry.value().clone();
+            }
+            visited.push(current.clone());
+            if let Some(entries) = self.fs_cache.get_dir(&current) {
+                if let Some(path) =
+                    self.fs_cache
+                        .check_file_in_dir(&current, &entries, "tsconfig.json", true)
+                {
+                    break Some(path);
+                }
+            }
+            match current.parent() {
+                Some(parent) if parent != current => {
+                    current = parent.to_path_buf();
+                }
+                _ => break None,
+            }
+        };
+        for dir in visited {
+            self.nearest_cache.insert(dir, found.clone());
+        }
+        self.nearest_cache
+            .insert(context_dir.to_path_buf(), found.clone());
         found
     }
 
-    fn get_or_load_projects(&self, tsconfig_path: &Path) -> Arc<Vec<TsConfigProject>> {
-        let canonical = fs::canonicalize(tsconfig_path).unwrap_or_else(|_| join_paths(&[tsconfig_path]));
-        if let Some(entry) = self.project_cache.get(&canonical) {
+    fn get_or_load_projects(&self, canonical_tsconfig: &Path) -> Arc<Vec<Arc<TsConfigProject>>> {
+        if let Some(entry) = self.project_cache.get(canonical_tsconfig) {
             return Arc::clone(entry.value());
         }
-        let loaded = Arc::new(load_tsconfig_projects(&canonical));
-        self.project_cache.insert(canonical, Arc::clone(&loaded));
+        let loaded = Arc::new(
+            load_tsconfig_projects_with_cache(canonical_tsconfig, Some(&self.fs_cache))
+                .into_iter()
+                .map(Arc::new)
+                .collect(),
+        );
+        self.project_cache
+            .insert(canonical_tsconfig.to_path_buf(), Arc::clone(&loaded));
         loaded
     }
 }
 
 fn read_tsconfig_json(tsconfig_path: &Path) -> Option<Value> {
     let content = fs::read_to_string(tsconfig_path).ok()?;
+    // Fast path: standard valid JSON without comments/trailing commas
+    if let Ok(val) = serde_json::from_str::<Value>(&content) {
+        return Some(val);
+    }
     let cleaned = strip_jsonc_comments(&content, true);
     serde_json::from_str::<Value>(&cleaned).ok()
 }
 
-fn resolve_extends_path(base_dir: &Path, extends_str: &str) -> Option<PathBuf> {
+fn resolve_extends_path(
+    base_dir: &Path,
+    extends_str: &str,
+    fs_cache: Option<&FsCache>,
+) -> Option<PathBuf> {
     if extends_str.starts_with('.') || Path::new(extends_str).is_absolute() {
-        let candidate = join_paths(&[base_dir, Path::new(extends_str)]);
-        if candidate.is_file() {
+        let candidate = fast_join_path(base_dir, extends_str);
+        let is_file = |p: &Path| match fs_cache {
+            Some(fc) => fc.is_file(p),
+            None => p.is_file(),
+        };
+        if is_file(&candidate) {
             return Some(candidate);
         }
         let with_json = PathBuf::from(format!("{}.json", candidate.to_string_lossy()));
-        if with_json.is_file() {
+        if is_file(&with_json) {
             return Some(with_json);
         }
         let dir_tsconfig = candidate.join("tsconfig.json");
-        if dir_tsconfig.is_file() {
+        if is_file(&dir_tsconfig) {
             return Some(dir_tsconfig);
         }
     }
     None
 }
 
-fn parse_single_project(tsconfig_path: &Path, visited_extends: &mut HashSet<PathBuf>) -> Option<TsConfigProject> {
-    let full_path = fs::canonicalize(tsconfig_path).unwrap_or_else(|_| join_paths(&[tsconfig_path]));
+#[derive(Clone)]
+struct RawParsedProject {
+    dir: PathBuf,
+    base_url: Option<PathBuf>,
+    paths: Vec<(String, Vec<String>)>,
+}
+
+fn parse_single_project_cached(
+    tsconfig_path: &Path,
+    visited_extends: &mut HashSet<PathBuf>,
+    json_cache: &mut FxHashMap<PathBuf, Option<Value>>,
+    parsed_cache: &mut FxHashMap<PathBuf, Option<RawParsedProject>>,
+    fs_cache: Option<&FsCache>,
+) -> Option<RawParsedProject> {
+    let full_path = match fs_cache {
+        Some(fc) => fc.canonicalize(tsconfig_path),
+        None => fs::canonicalize(tsconfig_path).unwrap_or_else(|_| join_paths(&[tsconfig_path])),
+    };
+
+    if let Some(cached) = parsed_cache.get(&full_path) {
+        return cached.clone();
+    }
+
     if !visited_extends.insert(full_path.clone()) {
         return None;
     }
 
-    let json = read_tsconfig_json(&full_path)?;
+    let json = json_cache
+        .entry(full_path.clone())
+        .or_insert_with(|| read_tsconfig_json(&full_path))
+        .clone()?;
     let dir = full_path.parent()?.to_path_buf();
 
     let mut base_url: Option<PathBuf> = None;
     let mut paths_map: Vec<(String, Vec<String>)> = Vec::new();
 
-    // Handle `extends` (string or array of strings in TS 5.0+)
     if let Some(ext_val) = json.get("extends") {
         let mut parent_specs: Vec<&str> = Vec::new();
         if let Some(s) = ext_val.as_str() {
@@ -119,8 +333,14 @@ fn parse_single_project(tsconfig_path: &Path, visited_extends: &mut HashSet<Path
             }
         }
         for spec in parent_specs {
-            if let Some(parent_path) = resolve_extends_path(&dir, spec) {
-                if let Some(parent_proj) = parse_single_project(&parent_path, visited_extends) {
+            if let Some(parent_path) = resolve_extends_path(&dir, spec, fs_cache) {
+                if let Some(parent_proj) = parse_single_project_cached(
+                    &parent_path,
+                    visited_extends,
+                    json_cache,
+                    parsed_cache,
+                    fs_cache,
+                ) {
                     if parent_proj.base_url.is_some() {
                         base_url = parent_proj.base_url;
                     }
@@ -138,7 +358,7 @@ fn parse_single_project(tsconfig_path: &Path, visited_extends: &mut HashSet<Path
 
     if let Some(co) = json.get("compilerOptions") {
         if let Some(bu) = co.get("baseUrl").and_then(|v| v.as_str()) {
-            base_url = Some(join_paths(&[&dir, Path::new(bu)]));
+            base_url = Some(fast_join_path(&dir, bu));
         }
         if let Some(paths_obj) = co.get("paths").and_then(|v| v.as_object()) {
             for (k, v) in paths_obj {
@@ -157,37 +377,77 @@ fn parse_single_project(tsconfig_path: &Path, visited_extends: &mut HashSet<Path
         }
     }
 
-    Some(TsConfigProject {
+    let proj = RawParsedProject {
         dir,
         base_url,
         paths: paths_map,
-    })
+    };
+    parsed_cache.insert(full_path, Some(proj.clone()));
+    Some(proj)
 }
 
-fn resolve_reference_tsconfig(base_dir: &Path, reference_path: &str) -> PathBuf {
-    let target = join_paths(&[base_dir, Path::new(reference_path)]);
-    if target.extension().is_some() && !target.is_dir() {
+fn resolve_reference_tsconfig(
+    base_dir: &Path,
+    reference_path: &str,
+    fs_cache: Option<&FsCache>,
+) -> PathBuf {
+    let target = fast_join_path(base_dir, reference_path);
+    let is_dir = match fs_cache {
+        Some(fc) => fc.is_dir(&target),
+        None => target.is_dir(),
+    };
+    if target.extension().is_some() && !is_dir {
         target
     } else {
         target.join("tsconfig.json")
     }
 }
 
-pub fn load_tsconfig_projects(tsconfig_path: &Path) -> Vec<TsConfigProject> {
+fn load_tsconfig_projects_with_cache(
+    tsconfig_path: &Path,
+    fs_cache: Option<&FsCache>,
+) -> Vec<TsConfigProject> {
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut projects: Vec<TsConfigProject> = Vec::new();
+    let mut json_cache: FxHashMap<PathBuf, Option<Value>> = FxHashMap::default();
+    let mut parsed_cache: FxHashMap<PathBuf, Option<RawParsedProject>> = FxHashMap::default();
 
-    fn visit(current: &Path, seen: &mut HashSet<PathBuf>, projects: &mut Vec<TsConfigProject>) {
-        let full_path = fs::canonicalize(current).unwrap_or_else(|_| join_paths(&[current]));
+    fn visit(
+        current: &Path,
+        seen: &mut HashSet<PathBuf>,
+        projects: &mut Vec<TsConfigProject>,
+        json_cache: &mut FxHashMap<PathBuf, Option<Value>>,
+        parsed_cache: &mut FxHashMap<PathBuf, Option<RawParsedProject>>,
+        fs_cache: Option<&FsCache>,
+    ) {
+        let full_path = match fs_cache {
+            Some(fc) => fc.canonicalize(current),
+            None => fs::canonicalize(current).unwrap_or_else(|_| join_paths(&[current])),
+        };
         if !seen.insert(full_path.clone()) {
             return;
         }
-        let Some(json) = read_tsconfig_json(&full_path) else {
+        let Some(json) = json_cache
+            .entry(full_path.clone())
+            .or_insert_with(|| read_tsconfig_json(&full_path))
+            .clone()
+        else {
             return;
         };
         let mut visited_extends = HashSet::new();
-        if let Some(project) = parse_single_project(&full_path, &mut visited_extends) {
-            projects.push(project);
+        if let Some(raw) = parse_single_project_cached(
+            &full_path,
+            &mut visited_extends,
+            json_cache,
+            parsed_cache,
+            fs_cache,
+        ) {
+            projects.push(TsConfigProject::from_raw(
+                raw.dir,
+                raw.base_url,
+                raw.paths,
+                fs_cache,
+            ));
         }
         let Some(base_dir) = full_path.parent() else {
             return;
@@ -195,33 +455,26 @@ pub fn load_tsconfig_projects(tsconfig_path: &Path) -> Vec<TsConfigProject> {
         if let Some(refs) = json.get("references").and_then(|v| v.as_array()) {
             for reference in refs {
                 if let Some(ref_path) = reference.get("path").and_then(|v| v.as_str()) {
-                    let target = resolve_reference_tsconfig(base_dir, ref_path);
-                    visit(&target, seen, projects);
+                    let target = resolve_reference_tsconfig(base_dir, ref_path, fs_cache);
+                    visit(&target, seen, projects, json_cache, parsed_cache, fs_cache);
                 }
             }
         }
     }
 
-    visit(tsconfig_path, &mut seen, &mut projects);
+    visit(
+        tsconfig_path,
+        &mut seen,
+        &mut projects,
+        &mut json_cache,
+        &mut parsed_cache,
+        fs_cache,
+    );
     projects
 }
 
-fn is_inside_path(parent: &Path, child: &Path) -> bool {
-    let parent_norm = join_paths(&[parent]);
-    let child_norm = join_paths(&[child]);
-    child_norm.starts_with(&parent_norm)
-}
-
-fn find_project_for_context<'a>(
-    projects: &'a [TsConfigProject],
-    context_dir: &Path,
-) -> &'a TsConfigProject {
-    let canonical_ctx = fs::canonicalize(context_dir).unwrap_or_else(|_| join_paths(&[context_dir]));
-    projects
-        .iter()
-        .filter(|p| is_inside_path(&p.dir, &canonical_ctx))
-        .max_by_key(|p| p.dir.as_os_str().len())
-        .unwrap_or(&projects[0])
+pub fn load_tsconfig_projects(tsconfig_path: &Path) -> Vec<TsConfigProject> {
+    load_tsconfig_projects_with_cache(tsconfig_path, None)
 }
 
 pub fn find_nearest_tsconfig(context_dir: &Path) -> Option<PathBuf> {

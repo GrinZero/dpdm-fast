@@ -12,7 +12,6 @@ doctest = false
 clap = { version = "4.5.17", features = ["derive"] } # 用于命令行参数解析
 glob = "0.3"                                         # 用于文件路径匹配
 serde_json = "1.0"                                   # 用于 JSON 处理
-tokio = { version = "1.0", features = ["full"] }
 regex = "1"
 swc_core = { version = "31.0.1", features = [
   "ecma_parser",
@@ -25,6 +24,16 @@ swc_core = { version = "31.0.1", features = [
 serde = { version = "1.0", features = ["derive"] }
 futures = "0.3"
 lazy_static = "1.5.0"
-spinoff = "0.8.0"
 colored = "2.1"
 dashmap = "6.1.0"
+memchr = "2.7"
+parking_lot = "0.12"
+rustc-hash = "2.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
