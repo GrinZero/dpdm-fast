@@ -3,9 +3,8 @@
     <br/>
     <img src="https://img.shields.io/npm/v/dpdm-fast" alt="version">
     <img src="https://img.shields.io/npm/dm/dpdm-fast" alt="downloads">
-    <img src="https://img.shields.io/github/stars/acrazing/dpdm" alt="stars">
-    <img src="https://img.shields.io/librariesio/github/acrazing/dpdm" alt="dependencies">
-    <img src="https://img.shields.io/github/license/acrazing/dpdm" alt="license">
+    <img src="https://img.shields.io/github/stars/GrinZero/dpdm-fast" alt="stars">
+    <img src="https://img.shields.io/github/license/GrinZero/dpdm-fast" alt="license">
 </h1>
 
 <p align="center">A robust static dependency analyzer for your <code>JavaScript</code> and <code>TypeScript</code> projects with <code>Rust</code> !</p>
@@ -24,15 +23,15 @@
 
 ## Highlights
 
-> This is fork from [acrazing/dpdm](https://github.com/acrazing/dpdm), and compability with `dpdm` 99%. It's faster and bring a performance improvement of more than ten times!(Please use `--no-progress` to be fastest, `progress` will be slower than `dpdm` with `node`).
+`dpdm-fast` is a high-performance static dependency analyzer built with **Rust** and **SWC**, delivering 10x+ faster analysis for JavaScript and TypeScript projects (tip: keep `--no-progress` for maximum speed).
 
-- Supports `CommonJS`, `ESM`.
-- Supports `JavaScript` and `TypeScript` completely.
+- Supports `CommonJS` and `ESM`.
+- Full `JavaScript` and `TypeScript` support:
   - Supports TypeScript [path mapping](https://www.typescriptlang.org/docs/handbook/module-resolution.html#path-mapping).
-  - Supports ignore TypeScript type dependencies.
-- Light weight: use [TypeScript](https://npmjs.com/package/typescript) to parse all modules.
-- Fast: use `Rust` and `swc-parser` to parse all modules. **This will bring a performance improvement of more than ten times!**
-- Stable output: This is compared to `madge`, whose results are completely inconclusive when analyze `TypeScript`.
+  - Supports ignoring TypeScript type-only dependencies (`-T` / `--transform`).
+  - Supports symbol-level dependency analysis (`-S` / `--symbol`).
+- Fast: powered by `Rust` and `SWC` to parse all modules with 10x+ performance improvements.
+- Stable output: deterministic dependency analysis for TypeScript and JavaScript projects.
 
 ## Install
 
@@ -149,10 +148,10 @@ Options:
 
 ## Usage as a package
 
-> TODO: This part has not yet been completed. So if you call the API, it will auto use `dpdm-ts`. Next time I will use `wasm-bindgen` to call rust api.
+> Note: Native Rust/WASM programmatic bindings are still in progress. Calling the JS/TS API currently uses the bundled TypeScript implementation.
 
 ```typescript jsx
-import { parseDependencyTree, parseCircular, prettyCircular } from 'dpdm';
+import { parseDependencyTree, parseCircular, prettyCircular } from 'dpdm-fast';
 
 parseDependencyTree('./index', {
   /* options, see below */

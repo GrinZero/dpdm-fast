@@ -8,6 +8,7 @@
     "registry": "https://registry.npmjs.org"
   },
   "keywords": [
+    "dpdm-fast",
     "dpdm",
     "circular",
     "dependency",
@@ -62,8 +63,12 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/GrinZero/dpdm"
+    "url": "https://github.com/GrinZero/dpdm-fast"
   },
+  "bugs": {
+    "url": "https://github.com/GrinZero/dpdm-fast/issues"
+  },
+  "homepage": "https://github.com/GrinZero/dpdm-fast#readme",
   "license": "MIT",
   "devDependencies": {
     "@types/fs-extra": "^11.0.4",
