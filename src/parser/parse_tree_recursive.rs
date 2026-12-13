@@ -1,42 +1,37 @@
 use super::dependenct_collector::DependencyCollector;
-use super::types::{Alias, Dependency, IsModule, ParseOptions};
+use super::types::{Dependency, IsModule, ParseOptions};
+use crate::node_resolve::node_builtins::BUILTINS;
 use crate::parser::strip_type_only_imports::StripTypeOnlyImports;
 use crate::parser::types::{DependencyTree, ExportSymbol, ImportSymbol, SymbolNode, SymbolTree};
 use crate::utils::resolver::simple_resolver;
-use lazy_static::lazy_static;
+use crate::utils::tsconfig::TsConfigResolver;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use swc_core::common::{sync::Lrc, FileName, Mark, SourceMap};
-use swc_core::common::{Globals, GLOBALS};
+use swc_core::common::comments::SingleThreadedComments;
+use swc_core::common::{sync::Lrc, FileName, Globals, Mark, SourceMap, GLOBALS};
 use swc_core::ecma::ast::{EsVersion, Program};
-use swc_core::ecma::parser::Lexer;
-use swc_core::ecma::parser::{Parser, StringInput, Syntax, TsSyntax};
+use swc_core::ecma::parser::{Lexer, Parser, StringInput, Syntax, TsSyntax};
 use swc_core::ecma::transforms::base::resolver;
-use swc_core::ecma::transforms::typescript::strip_type;
+use swc_core::ecma::transforms::typescript::strip;
 use swc_core::ecma::utils::swc_common;
 use swc_core::ecma::visit::{VisitMutWith, VisitWith};
-
-lazy_static! {
-    static ref CACHE: Mutex<HashMap<String, Arc<Option<Vec<Dependency>>>>> =
-        Mutex::new(HashMap::new());
-}
 
 pub async fn parse_tree_recursive(
     context: PathBuf,
     path: PathBuf,
     output: Arc<Mutex<DependencyTree>>,
     symbol_output: Arc<Mutex<SymbolTree>>,
-    cm: Arc<Lrc<SourceMap>>,    // 将 Lrc<SourceMap> 包装在 Arc 中
-    options: Arc<ParseOptions>, // 将 ParseOptions 包装在 Arc 中
-    alias: Option<Arc<Alias>>,
+    cm: Arc<Lrc<SourceMap>>,
+    options: Arc<ParseOptions>,
+    tsconfig_resolver: Arc<TsConfigResolver>,
 ) -> Option<String> {
-    let id: Option<String> = match simple_resolver(
-        &context.to_string_lossy().to_string(),
-        &path.to_string_lossy().to_string(),
+    let resolved_id: Option<String> = match simple_resolver(
+        &context.to_string_lossy(),
+        &path.to_string_lossy(),
         &options.extensions,
-        alias.as_deref(),
+        Some(tsconfig_resolver.as_ref()),
     )
     .await
     {
@@ -47,54 +42,53 @@ pub async fn parse_tree_recursive(
         }
     };
 
-    let id: String = match id {
-        Some(id) => {
-            let output_lock = output.lock().unwrap();
+    let id: String = match resolved_id {
+        Some(raw_id) => {
+            // Keep Node built-ins as bare names; canonicalize real file paths so symlinks/aliases unify
+            let id = if BUILTINS.contains(&raw_id.as_str()) {
+                raw_id
+            } else {
+                fs::canonicalize(&raw_id)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or(raw_id)
+            };
+
+            let mut output_lock = output.lock().unwrap();
             if output_lock.contains_key(&id) {
                 return Some(id);
             }
+            if !options.include.is_match(&id) || options.exclude.is_match(&id) {
+                output_lock.insert(id.clone(), Arc::new(None));
+                return Some(id);
+            }
+            let is_js = if BUILTINS.contains(&id.as_str()) {
+                false
+            } else {
+                match Path::new(&id).extension() {
+                    Some(ext) => {
+                        let ext_str = ext.to_string_lossy();
+                        let ext_with_dot = if ext_str.is_empty() {
+                            String::new()
+                        } else {
+                            format!(".{}", ext_str)
+                        };
+                        options.js.contains(&ext_with_dot)
+                    }
+                    None => false,
+                }
+            };
+            if !is_js {
+                output_lock.insert(id.clone(), Arc::new(Some(Vec::new())));
+                return Some(id);
+            }
+            // Reserve slot before async/parsing work to prevent duplicate concurrent parsing
+            output_lock.insert(id.clone(), Arc::new(Some(Vec::new())));
             id
         }
         None => {
             return None;
         }
     };
-
-    // 检查缓存
-    {
-        let cache = CACHE.lock().unwrap();
-        if let Some(cached_result) = cache.get(&id) {
-            let mut output_lock = output.lock().unwrap();
-            output_lock.insert(id.clone(), Arc::clone(cached_result));
-            return Some(id.clone());
-        }
-    }
-
-    if !options.include.is_match(&id) || options.exclude.is_match(&id) {
-        let mut output_lock = output.lock().unwrap();
-        output_lock.insert(id.clone(), Arc::new(None));
-        return Some(id.clone());
-    }
-
-    match Path::new(&id).extension() {
-        Some(ext) => {
-            let ext: String = if ext.to_string_lossy().to_string() == "" {
-                String::new()
-            } else {
-                format!(".{}", ext.to_string_lossy().to_string())
-            };
-            if !options.js.contains(&ext) {
-                let mut output_lock = output.lock().unwrap();
-                output_lock.insert(id.clone(), Arc::new(Some(Vec::new())));
-                return Some(id.clone());
-            }
-        }
-        None => {
-            let mut output_lock = output.lock().unwrap();
-            output_lock.insert(id.clone(), Arc::new(Some(Vec::new())));
-            return Some(id.clone());
-        }
-    }
 
     if let Some(progress) = &options.progress {
         {
@@ -116,9 +110,14 @@ pub async fn parse_tree_recursive(
             spinner.update_text(text);
         }
     }
-    let file_content = fs::read_to_string(&id).expect("Unable to read file");
+
+    let file_content = match fs::read_to_string(&id) {
+        Ok(content) => content,
+        Err(_) => return Some(id),
+    };
 
     let id_path: PathBuf = Path::new(&id).to_path_buf();
+    let comments = SingleThreadedComments::default();
 
     // 使用 swc 解析代码
     let fm: Lrc<swc_common::SourceFile> =
@@ -126,12 +125,12 @@ pub async fn parse_tree_recursive(
     let lexer = Lexer::new(
         Syntax::Typescript(TsSyntax {
             tsx: true,
-            decorators: false,
+            decorators: true,
             ..Default::default()
         }),
         EsVersion::EsNext,
         StringInput::from(&*fm),
-        None,
+        Some(&comments),
     );
 
     let mut parser: Parser<Lexer<'_>> = Parser::new_from(lexer);
@@ -144,26 +143,22 @@ pub async fn parse_tree_recursive(
     let mut program: Program = match program_result {
         Ok(program) => program,
         Err(_err) => {
-            // eprintln!("Failed to parse program: {:?}", err);
-            return None;
+            return Some(id);
         }
     };
 
     program = match options.transform {
-        true => match id.ends_with(".tsx") || id.ends_with(".ts") {
-            true => {
-                let program = GLOBALS.set(&Globals::new(), || {
-                    let unresolved_mark = Mark::new();
-                    let top_level_mark = Mark::new();
+        true => match id.ends_with(".tsx") || id.ends_with(".ts") || id.ends_with(".mts") || id.ends_with(".cts") {
+            true => GLOBALS.set(&Globals::new(), || {
+                let unresolved_mark = Mark::new();
+                let top_level_mark = Mark::new();
 
-                    program.visit_mut_with(&mut resolver(unresolved_mark, top_level_mark, true));
-                    program.visit_mut_with(&mut StripTypeOnlyImports);
-                    program.visit_mut_with(&mut strip_type());
+                program.visit_mut_with(&mut resolver(unresolved_mark, top_level_mark, true));
+                program.visit_mut_with(&mut StripTypeOnlyImports);
+                program.mutate(&mut strip(unresolved_mark, top_level_mark));
 
-                    program
-                });
                 program
-            }
+            }),
             false => program,
         },
         false => program,
@@ -172,14 +167,9 @@ pub async fn parse_tree_recursive(
     let new_context: PathBuf = Path::new(&id).parent().unwrap().to_path_buf();
 
     let dependencies: Vec<Dependency> = Vec::new();
-    {
-        let mut output_lock = output.lock().unwrap();
-        output_lock.insert(id.clone(), Arc::new(Some(Vec::new())));
-    }
-
     let exports: Vec<ExportSymbol> = Vec::new();
     let imports: Vec<ImportSymbol> = Vec::new();
-    // 创建一个依赖收集器
+
     let mut collector: DependencyCollector = DependencyCollector {
         id,
         path: path.clone(),
@@ -190,67 +180,58 @@ pub async fn parse_tree_recursive(
         imports,
         next_import_id: 0,
         local_symbol_map: HashMap::new(),
-        // local_dynamic_import_ids: vec![]
         dynamic_import_expr_to_id_map: HashMap::new(),
+        comments: &comments,
+        stmt_spans: Vec::new(),
     };
 
-    // 遍历 AST
     program.visit_with(&mut collector);
 
-    {
+    let collected_id = collector.id.clone();
+    let mut collected_deps = collector.dependencies;
+
+    if options.symbol {
         let symbol_node = SymbolNode {
             exports: collector.exports,
             imports: collector.imports,
         };
         let mut symbol_tree_lock = symbol_output.lock().unwrap();
-        symbol_tree_lock.insert(collector.id.clone(), Arc::new(Some(symbol_node)));
+        symbol_tree_lock.insert(collected_id.clone(), Arc::new(Some(symbol_node)));
     }
 
     let mut deps: Vec<_> = Vec::new();
-    for dep in &collector.dependencies {
-        let path: PathBuf = PathBuf::from(dep.request.clone());
-        let new_context: PathBuf = new_context.clone();
+    for dep in &collected_deps {
+        let dep_path: PathBuf = PathBuf::from(dep.request.clone());
+        let new_context_clone: PathBuf = new_context.clone();
         let output_clone = Arc::clone(&output);
         let symbol_output_clone = Arc::clone(&symbol_output);
         let cm_clone = Arc::clone(&cm);
         let options_clone = Arc::clone(&options);
-        let alias_clone = alias.clone();
+        let tsconfig_clone = Arc::clone(&tsconfig_resolver);
         let dep_future = async move {
             Box::pin(parse_tree_recursive(
-                new_context,
-                path,
+                new_context_clone,
+                dep_path,
                 output_clone,
                 symbol_output_clone,
                 cm_clone,
                 options_clone,
-                alias_clone,
+                tsconfig_clone,
             ))
+            .await
         };
         deps.push(dep_future);
     }
 
     let results = futures::future::join_all(deps).await;
-    for (i, dep) in results.into_iter().enumerate() {
-        collector.dependencies[i].id = dep.await;
+    for (i, dep_id) in results.into_iter().enumerate() {
+        collected_deps[i].id = dep_id;
     }
 
-    collector.dependencies.retain(|dep| {
-        if let Some(ref id) = dep.id {
-            !id.contains("node_modules")
-        } else {
-            true
-        }
-    });
-
-    // 将收集到的依赖存储到输出和缓存中
-    let dependencies = Arc::new(Some(collector.dependencies));
+    let dependencies = Arc::new(Some(collected_deps));
     {
         let mut output_lock = output.lock().unwrap();
-        output_lock.insert(collector.id.clone(), dependencies.clone());
-    }
-    {
-        let mut cache = CACHE.lock().unwrap();
-        cache.insert(collector.id.clone(), dependencies.clone());
+        output_lock.insert(collected_id.clone(), dependencies);
     }
 
     if let Some(progress) = &options.progress {
@@ -269,5 +250,5 @@ pub async fn parse_tree_recursive(
             spinner.update_text(text);
         }
     }
-    Some(collector.id.clone())
+    Some(collected_id)
 }

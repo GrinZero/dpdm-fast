@@ -1,4 +1,48 @@
-use std::path::{Component, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+pub fn normalize_slashes(input: &str) -> String {
+    input.replace('\\', "/")
+}
+
+pub fn relative_path<P: AsRef<Path>, Q: AsRef<Path>>(from: P, to: Q) -> String {
+    let from_norm = join_paths(&[from.as_ref()]);
+    let to_norm = join_paths(&[to.as_ref()]);
+
+    let from_comps: Vec<Component> = from_norm.components().collect();
+    let to_comps: Vec<Component> = to_norm.components().collect();
+
+    if from_comps.first() != to_comps.first() {
+        return normalize_slashes(&to_norm.to_string_lossy());
+    }
+
+    let mut common = 0;
+    while common < from_comps.len()
+        && common < to_comps.len()
+        && from_comps[common] == to_comps[common]
+    {
+        common += 1;
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    for comp in &from_comps[common..] {
+        if matches!(comp, Component::Normal(_)) {
+            parts.push("..".to_string());
+        }
+    }
+    for comp in &to_comps[common..] {
+        match comp {
+            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            Component::ParentDir => parts.push("..".to_string()),
+            _ => {}
+        }
+    }
+
+    if parts.is_empty() {
+        String::new()
+    } else {
+        parts.join("/")
+    }
+}
 
 pub fn join_paths<P: AsRef<std::path::Path>>(paths: &[P]) -> PathBuf {
     let mut result = PathBuf::new();

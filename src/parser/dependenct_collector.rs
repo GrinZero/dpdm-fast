@@ -4,13 +4,15 @@ use super::consts::DependencyKind;
 use super::types::Dependency;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use swc_core::common::comments::{Comments, SingleThreadedComments};
+use swc_core::common::{Span, Spanned};
 use swc_core::ecma::ast::{
     Callee, Decl, ExportDecl, Ident, ImportSpecifier, ModuleExportName, Pat,
 };
 use swc_core::ecma::utils::swc_ecma_ast;
 use swc_core::ecma::visit::{Visit, VisitWith};
 
-pub struct DependencyCollector {
+pub struct DependencyCollector<'c> {
     pub path: PathBuf,
     pub dependencies: Vec<Dependency>,
     pub id: String,
@@ -19,17 +21,39 @@ pub struct DependencyCollector {
     pub imports: Vec<ImportSymbol>,
     pub exports: Vec<ExportSymbol>,
     pub local_symbol_map: HashMap<String, Vec<String>>,
-    pub next_import_id: usize, // pub local_dynamic_import_ids: Vec<usize>
+    pub next_import_id: usize,
     pub dynamic_import_expr_to_id_map: HashMap<String, usize>,
+    pub comments: &'c SingleThreadedComments,
+    pub stmt_spans: Vec<Span>,
 }
 
-impl DependencyCollector {
-    fn collect_dynamic_import_ids(&mut self, expr: &swc_ecma_ast::Expr) -> Vec<usize> {
-        struct ImportIdCollector<'a> {
-            found_ids: Vec<usize>,
-            collector: &'a mut DependencyCollector,
+impl<'c> DependencyCollector<'c> {
+    fn has_dpdm_ignore_at(&self, span: Span) -> bool {
+        self.comments
+            .get_leading(span.lo)
+            .map(|list| list.iter().any(|c| c.text.contains("@dpdm-ignore")))
+            .unwrap_or(false)
+    }
+
+    fn is_dpdm_ignored(&self, span: Span, check_enclosing_stmt: bool) -> bool {
+        if self.has_dpdm_ignore_at(span) {
+            return true;
         }
-        impl<'a> Visit for ImportIdCollector<'a> {
+        if check_enclosing_stmt {
+            if let Some(&stmt_span) = self.stmt_spans.last() {
+                if stmt_span != span && self.has_dpdm_ignore_at(stmt_span) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    fn collect_dynamic_import_ids(&mut self, expr: &swc_ecma_ast::Expr) -> Vec<usize> {
+        struct ImportIdCollector<'a, 'c> {
+            found_ids: Vec<usize>,
+            collector: &'a mut DependencyCollector<'c>,
+        }
+        impl<'a, 'c> Visit for ImportIdCollector<'a, 'c> {
             fn visit_call_expr(&mut self, call_expr: &swc_ecma_ast::CallExpr) {
                 if let Callee::Import(_) = &call_expr.callee {
                     if let Some(arg) = call_expr.args.get(0) {
@@ -132,8 +156,17 @@ impl<'a> Visit for IdentCollector<'a> {
     }
 }
 
-impl Visit for DependencyCollector {
+impl<'c> Visit for DependencyCollector<'c> {
+    fn visit_stmt(&mut self, stmt: &swc_ecma_ast::Stmt) {
+        self.stmt_spans.push(stmt.span());
+        stmt.visit_children_with(self);
+        self.stmt_spans.pop();
+    }
+
     fn visit_import_decl(&mut self, import: &swc_ecma_ast::ImportDecl) {
+        if self.is_dpdm_ignored(import.span, false) {
+            return;
+        }
         // 处理静态导入
         let request = import.src.value.to_string();
         let dependency = Dependency {
@@ -177,39 +210,43 @@ impl Visit for DependencyCollector {
         if let Callee::Import(_) = &expr.callee {
             if let Some(arg) = expr.args.get(0) {
                 if let swc_ecma_ast::Expr::Lit(swc_ecma_ast::Lit::Str(ref s)) = *arg.expr {
-                    let request = s.value.to_string();
-                    let dependency = Dependency {
-                        issuer: self.path.to_string_lossy().to_string(),
-                        request: request.clone(),
-                        kind: DependencyKind::DynamicImport,
-                        id: Some(self.id.clone()),
-                    };
-                    if !self.skip_dynamic_imports {
-                        self.dependencies.push(dependency);
-                    }
-
-                    let id = if let Some(existing_id) =
-                        self.dynamic_import_expr_to_id_map.get(&request)
-                    {
-                        *existing_id
-                    } else {
-                        let new_id = self.next_import_id;
-                        self.next_import_id += 1;
-                        self.dynamic_import_expr_to_id_map
-                            .insert(request.clone(), new_id);
-                        new_id
-                    };
-
-                    let exists = self.imports.iter().any(|imp| imp.id == id);
-
-                    if !exists {
-                        let symbol = ImportSymbol {
-                            id,
-                            local: format!("__dynamic_import_{}", id),
-                            imported: "*".to_string(),
-                            source: request.clone(),
+                    if !self.is_dpdm_ignored(expr.span, true) {
+                        let request = s.value.to_string();
+                        let dependency = Dependency {
+                            issuer: self.path.to_string_lossy().to_string(),
+                            request: request.clone(),
+                            kind: DependencyKind::DynamicImport,
+                            id: Some(self.id.clone()),
                         };
-                        self.imports.push(symbol);
+                        if !self.skip_dynamic_imports {
+                            self.dependencies.push(dependency);
+                        }
+
+                        if self.collect_symbol {
+                            let id = if let Some(existing_id) =
+                                self.dynamic_import_expr_to_id_map.get(&request)
+                            {
+                                *existing_id
+                            } else {
+                                let new_id = self.next_import_id;
+                                self.next_import_id += 1;
+                                self.dynamic_import_expr_to_id_map
+                                    .insert(request.clone(), new_id);
+                                new_id
+                            };
+
+                            let exists = self.imports.iter().any(|imp| imp.id == id);
+
+                            if !exists {
+                                let symbol = ImportSymbol {
+                                    id,
+                                    local: format!("__dynamic_import_{}", id),
+                                    imported: "*".to_string(),
+                                    source: request.clone(),
+                                };
+                                self.imports.push(symbol);
+                            }
+                        }
                     }
                 }
             }
@@ -221,14 +258,16 @@ impl Visit for DependencyCollector {
                 if ident.sym == *"require" {
                     if let Some(arg) = expr.args.get(0) {
                         if let swc_ecma_ast::Expr::Lit(swc_ecma_ast::Lit::Str(ref s)) = *arg.expr {
-                            let request = s.value.to_string();
-                            let dependency = Dependency {
-                                issuer: self.path.to_string_lossy().to_string(),
-                                request,
-                                kind: DependencyKind::CommonJS,
-                                id: Some(self.id.clone()),
-                            };
-                            self.dependencies.push(dependency);
+                            if !self.is_dpdm_ignored(expr.span, true) {
+                                let request = s.value.to_string();
+                                let dependency = Dependency {
+                                    issuer: self.path.to_string_lossy().to_string(),
+                                    request,
+                                    kind: DependencyKind::CommonJS,
+                                    id: Some(self.id.clone()),
+                                };
+                                self.dependencies.push(dependency);
+                            }
                         }
                     }
                 }
@@ -238,6 +277,9 @@ impl Visit for DependencyCollector {
     }
 
     fn visit_export_all(&mut self, node: &swc_ecma_ast::ExportAll) {
+        if self.is_dpdm_ignored(node.span, false) {
+            return;
+        }
         let request = node.src.value.to_string();
         let dependency = Dependency {
             issuer: self.path.to_string_lossy().to_string(),
@@ -314,12 +356,26 @@ impl Visit for DependencyCollector {
     }
 
     fn visit_named_export(&mut self, export: &swc_ecma_ast::NamedExport) {
-        if !self.collect_symbol {
-            return export.visit_children_with(self);
+        if export.src.is_some() && self.is_dpdm_ignored(export.span, false) {
+            return;
         }
 
         // export { foo as bar } from './mod'
         let request = export.src.as_ref().map(|src| src.value.to_string());
+
+        if let Some(req) = &request {
+            let dependency = Dependency {
+                issuer: self.path.to_string_lossy().to_string(),
+                request: req.clone(),
+                kind: DependencyKind::StaticExport,
+                id: Some(self.id.clone()),
+            };
+            self.dependencies.push(dependency);
+        }
+
+        if !self.collect_symbol {
+            return export.visit_children_with(self);
+        }
 
         for specifier in &export.specifiers {
             match specifier {
@@ -347,16 +403,6 @@ impl Visit for DependencyCollector {
                         reexport_source: request.clone(),
                         depends_on,
                     });
-
-                    if let Some(req) = &request {
-                        let dependency = Dependency {
-                            issuer: self.path.to_string_lossy().to_string(),
-                            request: req.clone(),
-                            kind: DependencyKind::StaticExport,
-                            id: Some(self.id.clone()),
-                        };
-                        self.dependencies.push(dependency);
-                    }
                 }
                 swc_ecma_ast::ExportSpecifier::Default(_) => {
                     // 不太常见，忽略
@@ -373,16 +419,6 @@ impl Visit for DependencyCollector {
                         reexport_source: request.clone(),
                         depends_on: vec![],
                     });
-
-                    if let Some(req) = &request {
-                        let dependency = Dependency {
-                            issuer: self.path.to_string_lossy().to_string(),
-                            request: req.clone(),
-                            kind: DependencyKind::StaticExport,
-                            id: Some(self.id.clone()),
-                        };
-                        self.dependencies.push(dependency);
-                    }
                 }
             }
         }
@@ -510,7 +546,7 @@ impl Visit for DependencyCollector {
 
     fn visit_export_default_expr(&mut self, export: &swc_ecma_ast::ExportDefaultExpr) {
         if !self.collect_symbol {
-            return;
+            return export.visit_children_with(self);
         }
 
         let mut used_idents = vec![];

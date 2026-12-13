@@ -3,7 +3,7 @@ build/
 temp/
 esm/
 cjs/
-lib/
+/lib/
 __lizard*
 *.log
 local.*

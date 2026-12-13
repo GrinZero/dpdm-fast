@@ -5,14 +5,34 @@
 
 import chalk from 'chalk';
 import fs from 'fs-extra';
+import * as G from 'glob';
 import { builtinModules } from 'module';
 import path from 'path';
 import { DependencyKind } from './consts';
-import { Dependency, DependencyTree, ParseOptions } from './types';
+import {
+  Dependency,
+  DependencyTree,
+  ParseOptions,
+  WarningOptions,
+} from './types';
 
 const allBuiltins = new Set(builtinModules);
 
+export type SkippedImport = readonly [string, string];
+
+function createSkippedImportsRegExp(
+  skipImports: readonly SkippedImport[],
+): RegExp {
+  if (skipImports.length === 0) {
+    return /$./;
+  }
+  return new RegExp(
+    `^(?:${skipImports.map((item) => item.join(':')).join('|')})$`,
+  );
+}
+
 export const defaultOptions: ParseOptions = {
+  cwd: process.cwd(),
   context: process.cwd(),
   extensions: ['', '.ts', '.tsx', '.mjs', '.js', '.jsx', '.json'],
   js: ['.ts', '.tsx', '.mjs', '.js', '.jsx'],
@@ -24,31 +44,45 @@ export const defaultOptions: ParseOptions = {
   onProgress: () => void 0,
 };
 
+export const defaultWarningOptions: WarningOptions = {
+  ignoreMissWarnings: [],
+  ignoreSkipWarnings: [],
+};
+
 export function normalizeOptions(options: Partial<ParseOptions>): ParseOptions {
   const newOptions = { ...defaultOptions, ...options };
+  newOptions.cwd = path.resolve(options.cwd || process.cwd());
+  newOptions.context = path.resolve(newOptions.cwd, options.context || '.');
   if (newOptions.extensions.indexOf('') < 0) {
     newOptions.extensions.unshift('');
   }
-  newOptions.context = path.resolve(newOptions.context);
   if (options.tsconfig === void 0) {
     try {
       const tsconfig = path.join(newOptions.context, 'tsconfig.json');
       const stat = fs.statSync(tsconfig);
       if (stat.isFile()) {
-        options.tsconfig = tsconfig;
+        newOptions.tsconfig = tsconfig;
       }
     } catch {}
   } else {
+    const tsconfig = path.resolve(newOptions.cwd, options.tsconfig);
     let stat: fs.Stats | undefined;
     try {
-      stat = fs.statSync(options.tsconfig);
+      stat = fs.statSync(tsconfig);
     } catch {}
     if (!stat || !stat.isFile()) {
       throw new Error(`specified tsconfig "${options.tsconfig}" is not a file`);
     }
-    options.tsconfig = path.join(process.cwd(), options.tsconfig);
+    newOptions.tsconfig = tsconfig;
   }
   return newOptions;
+}
+
+export function globFiles(pattern: string, cwd: string): Promise<string[]> {
+  return G.glob(pattern, {
+    cwd,
+    windowsPathsNoEscape: pattern.includes('\\'),
+  });
 }
 
 export async function appendSuffix(
@@ -127,11 +161,177 @@ export function shortenTree(
   return output;
 }
 
+function getPackageNameFromRequest(request: string): string | null {
+  if (request.startsWith('.') || path.isAbsolute(request)) {
+    return null;
+  }
+  const parts = request.split('/');
+  if (request.startsWith('@')) {
+    return parts.length > 1 ? parts.slice(0, 2).join('/') : request;
+  }
+  return parts[0] || null;
+}
+
+function getPackageNameFromPath(
+  context: string,
+  id: string,
+  cache: Map<string, string | null>,
+): string | null {
+  if (allBuiltins.has(id)) {
+    return id;
+  }
+  const fullPath = path.isAbsolute(id) ? id : path.resolve(context, id);
+  let current = path.extname(fullPath) ? path.dirname(fullPath) : fullPath;
+  const root = path.parse(current).root;
+
+  while (true) {
+    const cached = cache.get(current);
+    if (cached !== void 0) {
+      return cached;
+    }
+
+    try {
+      const pkg = fs.readJSONSync(path.join(current, 'package.json'));
+      const name =
+        typeof pkg.name === 'string' && pkg.name
+          ? pkg.name
+          : path.relative(context, current) || path.basename(current);
+      cache.set(current, name);
+      return name;
+    } catch {}
+
+    if (current === root) {
+      cache.set(current, null);
+      return null;
+    }
+    current = path.dirname(current);
+  }
+}
+
+export function getPackageName(context: string, id: string): string | null {
+  return getPackageNameFromPath(context, id, new Map());
+}
+
+export function groupDependencyTreeByPackage(
+  tree: DependencyTree,
+  context: string,
+): DependencyTree {
+  const packages: Record<string, Dependency[] | null> = {};
+  const edges: Record<string, Set<string>> = {};
+  const cache = new Map<string, string | null>();
+
+  function ensurePackage(id: string, ignored = false) {
+    if (!(id in packages)) {
+      packages[id] = ignored ? null : [];
+    } else if (packages[id] === null && !ignored) {
+      packages[id] = [];
+    }
+  }
+
+  for (const id in tree) {
+    const issuerPackage = getPackageNameFromPath(context, id, cache) || id;
+    const deps = tree[id];
+    ensurePackage(issuerPackage, deps === null);
+    if (!deps) {
+      continue;
+    }
+
+    for (const dep of deps) {
+      const dependencyPackage = dep.id
+        ? getPackageNameFromPath(context, dep.id, cache)
+        : getPackageNameFromRequest(dep.request);
+      if (!dependencyPackage || dependencyPackage === issuerPackage) {
+        continue;
+      }
+
+      ensurePackage(dependencyPackage, dep.id ? tree[dep.id] === null : false);
+      const edgeSet = (edges[issuerPackage] =
+        edges[issuerPackage] || new Set());
+      if (edgeSet.has(dependencyPackage)) {
+        continue;
+      }
+      edgeSet.add(dependencyPackage);
+      (packages[issuerPackage] as Dependency[]).push({
+        issuer: issuerPackage,
+        request: dep.request,
+        kind: dep.kind,
+        id: dependencyPackage,
+      });
+    }
+  }
+
+  for (const id in packages) {
+    packages[id]?.sort((a, b) => a.id!.localeCompare(b.id!));
+  }
+  return packages;
+}
+
+export function groupEntriesByPackage(
+  entries: string[],
+  context: string,
+): string[] {
+  const output: string[] = [];
+  const seen = new Set<string>();
+  const cache = new Map<string, string | null>();
+  for (const entry of entries) {
+    const id = getPackageNameFromPath(context, entry, cache) || entry;
+    if (!seen.has(id)) {
+      output.push(id);
+      seen.add(id);
+    }
+  }
+  return output;
+}
+
+function getCircularKey(circular: string[]): string {
+  if (circular.length < 2) {
+    return circular.join('\0');
+  }
+  const rotations = circular.map((_, index) =>
+    circular.slice(index).concat(circular.slice(0, index)).join('\0'),
+  );
+  return rotations.sort()[0];
+}
+
+export function uniqueCirculars(circulars: string[][]): string[][] {
+  const output: string[][] = [];
+  const seen = new Set<string>();
+  for (const circular of circulars) {
+    const key = getCircularKey(circular);
+    if (!seen.has(key)) {
+      seen.add(key);
+      output.push(circular);
+    }
+  }
+  return output;
+}
+
+export function groupCircularsByPackage(
+  circulars: string[][],
+  context: string,
+): string[][] {
+  const cache = new Map<string, string | null>();
+  return uniqueCirculars(
+    circulars.map((circular) => {
+      const packages: string[] = [];
+      for (const id of circular) {
+        const packageName = getPackageNameFromPath(context, id, cache) || id;
+        if (packages[packages.length - 1] !== packageName) {
+          packages.push(packageName);
+        }
+      }
+      return packages;
+    }),
+  );
+}
+
 export function parseCircular(
   tree: DependencyTree,
   skipDynamicImports: boolean = false,
+  skipImports: readonly SkippedImport[] = [],
 ): string[][] {
   const circulars: string[][] = [];
+  const skippedImports = createSkippedImportsRegExp(skipImports);
 
   tree = { ...tree };
 
@@ -147,7 +347,9 @@ export function parseCircular(
         deps.forEach((dep) => {
           if (
             dep.id &&
-            (!skipDynamicImports || dep.kind !== DependencyKind.DynamicImport)
+            (!skipDynamicImports ||
+              dep.kind !== DependencyKind.DynamicImport) &&
+            !skippedImports.test(`${dep.issuer}:${dep.id}`)
           ) {
             visit(dep.id, used.slice());
           }
@@ -184,7 +386,9 @@ export function parseDependents(
 export function parseWarnings(
   tree: DependencyTree,
   dependents = parseDependents(tree),
+  options: Partial<WarningOptions> = {},
 ): string[] {
+  const fullOptions = { ...defaultWarningOptions, ...options };
   const warnings: string[] = [];
   const builtin = new Set<string>();
   for (const key in tree) {
@@ -193,6 +397,9 @@ export function parseWarnings(
       builtin.add(key);
     }
     if (!deps) {
+      if (fullOptions.ignoreSkipWarnings.some((regexp) => regexp.test(key))) {
+        continue;
+      }
       const parents = dependents[key] || [];
       const total = parents.length;
       warnings.push(
@@ -203,7 +410,12 @@ export function parseWarnings(
       );
     } else {
       for (const dep of deps) {
-        if (!dep.id) {
+        if (
+          !dep.id &&
+          !fullOptions.ignoreMissWarnings.some((regexp) =>
+            regexp.test(dep.request),
+          )
+        ) {
           warnings.push(
             `miss ${JSON.stringify(dep.request)} in ${JSON.stringify(
               dep.issuer,

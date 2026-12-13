@@ -1,119 +1,79 @@
 use super::parse_tree_recursive::parse_tree_recursive;
-use super::types::{Alias, ParseOptions};
-use crate::parser::types::{DependencyTree, SymbolTree};
-use crate::utils::json::strip_jsonc_comments;
+use super::types::{DependencyTree, ParseOptions, SymbolTree};
 use crate::utils::options::normalize_options;
-use crate::utils::path::join_paths;
+use crate::utils::path::{join_paths, normalize_slashes};
 use crate::utils::shorten::{shorten_symbol_tree, shorten_tree};
+use crate::utils::tsconfig::TsConfigResolver;
 use glob::glob;
 use std::collections::HashMap;
-use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use swc_core::common::{sync::Lrc, SourceMap};
 
+pub fn glob_files(pattern: &str, cwd: &Path) -> Vec<PathBuf> {
+    let normalized = normalize_slashes(pattern);
+    let full_pattern = if Path::new(&normalized).is_absolute() {
+        normalized.clone()
+    } else {
+        let joined = join_paths(&[cwd, Path::new(&normalized)]);
+        normalize_slashes(&joined.to_string_lossy())
+    };
+
+    let mut matches: Vec<PathBuf> = match glob(&full_pattern) {
+        Ok(paths) => paths.filter_map(Result::ok).collect(),
+        Err(_) => Vec::new(),
+    };
+
+    // Fallback when entry is an exact file path (e.g. contains glob-like chars or omits extension)
+    if matches.is_empty() {
+        let direct = if Path::new(&normalized).is_absolute() {
+            PathBuf::from(&normalized)
+        } else {
+            join_paths(&[cwd, Path::new(&normalized)])
+        };
+        if direct.exists() || !normalized.contains('*') {
+            matches.push(direct);
+        }
+    }
+
+    matches.sort();
+    matches
+}
+
 pub async fn parse_dependency_tree(
-    entries: &Vec<String>,
+    entries: &[String],
     base_options: &ParseOptions,
 ) -> (DependencyTree, SymbolTree) {
-    let options: ParseOptions = normalize_options(Some((*base_options).clone()));
+    let options: ParseOptions = normalize_options(Some(base_options.clone()));
+    let cwd_path = PathBuf::from(&options.cwd);
 
-    let tsconfig_json = match options.tsconfig.as_ref() {
-        Some(tsconfig) => {
-            let tsconfig_data: serde_json::Value = match fs::read_to_string(PathBuf::from(tsconfig))
-            {
-                Ok(content) => {
-                    let cleaned_content = strip_jsonc_comments(&content, true);
-                    match serde_json::from_str(&cleaned_content) {
-                        Ok(json) => json,
-                        Err(e) => {
-                            eprintln!("Failed to parse tsconfig.json: {:?}", e);
-                            return (HashMap::new(), HashMap::new());
-                        }
-                    }
-                }
-                Err(e) => {
-                    eprintln!("Failed to read tsconfig.json: {:?}", e);
-                    return (HashMap::new(), HashMap::new());
-                }
-            };
-            tsconfig_data
-        }
-        None => {
-            serde_json::json!({})
-        }
-    };
-
-    let current_directory = fs::canonicalize(PathBuf::from(".")).unwrap();
-    let root = match tsconfig_json
-        .get("compilerOptions")
-        .and_then(|co| co.get("baseUrl"))
-        .and_then(|bu| bu.as_str())
-    {
-        Some(base_url) => {
-            let base_url: PathBuf = PathBuf::from(base_url);
-            join_paths(&[&current_directory, &base_url])
-        }
-        None => current_directory.clone(),
-    };
-
-    let paths = match tsconfig_json
-        .get("compilerOptions")
-        .and_then(|co| co.get("paths"))
-    {
-        Some(paths) => paths,
-        None => &serde_json::Value::Null,
-    };
-
-    let alias = if paths.is_null() {
-        None
-    } else {
-        Some(Alias {
-            root,
-            paths: paths
-                .as_object()
-                .unwrap()
-                .iter()
-                .map(|(k, v)| {
-                    let values = v
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|val| val.as_str().unwrap().to_string())
-                        .collect();
-                    (k.clone(), values)
-                })
-                .collect(),
-        })
-    };
+    let tsconfig_resolver = Arc::new(TsConfigResolver::new(
+        options.tsconfig.as_ref().map(PathBuf::from),
+    ));
 
     let cm = Lrc::new(SourceMap::default());
     let output: Arc<Mutex<DependencyTree>> = Arc::new(Mutex::new(HashMap::new()));
     let symbol_output: Arc<Mutex<SymbolTree>> = Arc::new(Mutex::new(HashMap::new()));
 
-    // 获取文件列表
     let mut tasks = vec![];
     for entry in entries {
-        for entry_path in glob(&entry).expect("Failed to read glob pattern") {
-            match entry_path {
-                Ok(filename) => {
-                    let path: PathBuf = current_directory.join(filename);
-                    let output_clone = Arc::clone(&output);
-                    let symbol_output_clone = Arc::clone(&symbol_output);
-                    let alias_arc = alias.as_ref().map(|a| Arc::new(a.clone()));
-                    let task = parse_tree_recursive(
-                        current_directory.clone(),
-                        path,
-                        output_clone,
-                        symbol_output_clone,
-                        Arc::new(cm.clone()),
-                        Arc::new(options.clone()),
-                        alias_arc,
-                    );
-                    tasks.push(task);
-                }
-                Err(e) => eprintln!("{:?}", e),
-            }
+        for matched_path in glob_files(entry, &cwd_path) {
+            let output_clone = Arc::clone(&output);
+            let symbol_output_clone = Arc::clone(&symbol_output);
+            let cm_clone = Arc::new(cm.clone());
+            let options_clone = Arc::new(options.clone());
+            let tsconfig_clone = Arc::clone(&tsconfig_resolver);
+            let cwd_clone = cwd_path.clone();
+            let task = parse_tree_recursive(
+                cwd_clone,
+                matched_path,
+                output_clone,
+                symbol_output_clone,
+                cm_clone,
+                options_clone,
+                tsconfig_clone,
+            );
+            tasks.push(task);
         }
     }
 
@@ -121,13 +81,7 @@ pub async fn parse_dependency_tree(
 
     let output_lock = output.lock().unwrap();
     let symbol_lock = symbol_output.lock().unwrap();
-    let deps_tree = shorten_tree(
-        &current_directory.to_string_lossy().to_string(),
-        &output_lock,
-    );
-    let symbol_tree = shorten_symbol_tree(
-        &current_directory.to_string_lossy().to_string(),
-        &symbol_lock,
-    );
+    let deps_tree = shorten_tree(&options.context, &output_lock);
+    let symbol_tree = shorten_symbol_tree(&options.context, &symbol_lock);
     (deps_tree, symbol_tree)
 }

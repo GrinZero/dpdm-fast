@@ -43,6 +43,7 @@ impl fmt::Debug for Progress {
 
 #[derive(Debug, serde::Serialize, Clone)]
 pub struct ParseOptions {
+    pub cwd: String,
     pub context: String,
     pub extensions: Vec<String>,
     pub js: Vec<String>,

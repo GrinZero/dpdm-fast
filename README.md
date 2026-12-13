@@ -23,14 +23,17 @@
 
 ## Highlights
 
-`dpdm-fast` is a high-performance static dependency analyzer built with **Rust** and **SWC**, delivering 10x+ faster analysis for JavaScript and TypeScript projects (tip: keep `--no-progress` for maximum speed).
+`dpdm-fast` is a high-performance static dependency analyzer built with **Rust** and **SWC**, delivering 10x+ faster analysis as a compatible **superset of `dpdm` v4.3+**.
 
 - Supports `CommonJS` and `ESM`.
 - Full `JavaScript` and `TypeScript` support:
-  - Supports TypeScript [path mapping](https://www.typescriptlang.org/docs/handbook/module-resolution.html#path-mapping).
-  - Supports ignoring TypeScript type-only dependencies (`-T` / `--transform`).
-  - Supports symbol-level dependency analysis (`-S` / `--symbol`).
-- Fast: powered by `Rust` and `SWC` to parse all modules with 10x+ performance improvements.
+  - Supports TypeScript [path mapping](https://www.typescriptlang.org/docs/handbook/module-resolution.html#path-mapping), `extends`, package-local `tsconfig.json`, and TypeScript project references (`references`).
+  - Supports NodeNext ESM extension resolution (e.g. `./b.js` → `./b.ts`).
+  - Supports ignoring TypeScript type-only dependencies (`-T` / `--transform`) while preserving side-effect imports.
+  - Supports symbol-level dependency analysis (`-S` / `--symbol`, `dpdm-fast` extension).
+- Supports `dpdm.config.ts` and JavaScript/JSON config files (`--config` / `defineConfig`).
+- Supports inline `// @dpdm-ignore` comments, `--skip-imports`, `--ignore-miss-warning`, `--ignore-skip-warning`, `--cwd`, and `--group-by-package`.
+- Fast: powered by `Rust` and `SWC` with `--no-progress` enabled by default for maximum speed (pass `--progress` to show a spinner).
 - Stable output: deterministic dependency analysis for TypeScript and JavaScript projects.
 
 ## Install
@@ -77,13 +80,19 @@
    dpdm -T ./src/index.ts
    ```
 
-5. Find unused files by `index.js` in `src` directory:
+5. Symbol-level dependency analysis (`dpdm-fast` extension)
+
+   ```bash
+   dpdm -S -o output.json ./src/index.ts
+   ```
+
+6. Find unused files by `index.js` in `src` directory:
 
    ```bash
    dpdm --no-tree --no-warning --no-circular --detect-unused-files-from 'src/**/*.*' 'index.js'
    ```
 
-6. Skip dynamic imports:
+7. Skip dynamic imports:
 
    ```bash
    # The value circular will only ignore the dynamic imports
@@ -93,6 +102,64 @@
    dpdm --skip-dynamic-imports circular index.js
    ```
 
+8. Ignore specified imports when finding circular dependencies:
+
+   ```bash
+   dpdm ./src/index.js --skip-imports 'src/a.js:.*' --skip-imports 'src/c.js:src/d.js'
+   ```
+
+9. Analyze files from another working directory:
+
+   ```bash
+   dpdm --cwd ../other-project ./src/index.ts
+   ```
+
+10. Show dependencies and circular dependencies grouped by package:
+
+    ```bash
+    dpdm --group-by-package './packages/*/src/index.ts'
+    ```
+
+11. Use a config file:
+
+    ```typescript
+    // dpdm.config.ts
+    import { defineConfig } from 'dpdm-fast';
+
+    export default defineConfig({
+      files: ['./src/index.ts'],
+      exitCode: 'circular:1',
+      transform: true,
+      symbol: false,
+      warning: false,
+    });
+    ```
+
+    ```bash
+    dpdm
+    ```
+
+    `dpdm` searches for `dpdm.config.ts`, `dpdm.config.mts`,
+    `dpdm.config.cts`, `dpdm.config.mjs`, `dpdm.config.cjs`,
+    `dpdm.config.js`, or `dpdm.config.json` in the working directory. CLI
+    options override config file values.
+
+12. Ignore imports from source comments:
+
+    ```typescript
+    // @dpdm-ignore
+    import './intentional-cycle';
+    ```
+
+    The `@dpdm-ignore` comment can be placed before an `import`, `export`,
+    `require()`, or dynamic `import()` dependency.
+
+13. Ignore selected warnings:
+
+    ```bash
+    dpdm ./src/index.ts --ignore-miss-warning '^vscode$' --ignore-skip-warning '^node_modules/'
+    ```
+
 ### Options
 
 ```bash
@@ -100,42 +167,64 @@ $ dpdm --help
 
 Analyze the files' dependencies.
 
-Usage: dpdm [OPTIONS] <FILES>...
+Usage: dpdm [OPTIONS] [FILES]...
 
 Arguments:
-  <FILES>...  The file paths or globs
+  [FILES]...  The file paths or globs
 
 Options:
+      --config <CONFIG>
+          The config file path, default searches dpdm.config.* in cwd
       --context <CONTEXT>
-          The context directory to shorten path, default is current directory
+          The context directory to shorten path, default is cwd
+      --cwd <CWD>
+          The working directory used to match files and resolve relative paths, default is current directory
   -e, --extensions <EXTENSIONS>
-          Comma separated extensions to resolve [default: ts,tsx,mjs,js,jsx,json]
+          Comma separated extensions to resolve [aliases: ext]
       --js <JS>
-          Comma separated extensions indicate the file is js like [default: ts,tsx,mjs,js,jsx]
+          Comma separated extensions indicate the file is js like
       --include <INCLUDE>
-          Included filenames regexp in string, default includes all files [default: .*]
+          Included filenames regexp in string, default includes all files
       --exclude <EXCLUDE>
-          Excluded filenames regexp in string, set as empty string to include all files [default: node_modules]
+          Excluded filenames regexp in string, set as empty string to include all files
   -o, --output <OUTPUT>
           Output json to file
-      --no-tree
+      --tree
           Print tree to stdout
+      --no-tree
+          Do not print tree to stdout
       --circular
           Print circular to stdout
-      --no-warning
+      --no-circular
+          Do not print circular to stdout
+      --warning
           Print warning to stdout
+      --no-warning
+          Do not print warning to stdout
+  -S, --symbol
+          Enable symbol-level dependency analysis (dpdm-fast extension)
       --tsconfig <TSCONFIG>
           The tsconfig path, which is used for resolve path alias
   -T, --transform
           Transform typescript modules to javascript before analyze
       --exit-code <EXIT_CODE>
-          Exit with specified code
-      --no-progress
+          Exit with specified code (CASE:CODE, e.g. circular:1)
+      --progress
           Show progress bar
+      --no-progress
+          Do not show progress bar (default for maximum speed in dpdm-fast)
       --detect-unused-files-from <DETECT_UNUSED_FILES_FROM>
           This file is a glob, used for finding unused files
-      --skip-dynamic-imports <SKIP_DYNAMIC_IMPORTS>
-          Skip parse import(...) statement
+  -d, --skip-dynamic-imports <SKIP_DYNAMIC_IMPORTS>
+          Skip parse import(...) statement (`tree` or `circular`) [possible values: tree, circular]
+      --skip-imports <SKIP_IMPORTS>
+          Skip import edges from circular checks. Values are regexp ISSUER:DEPENDENCY pairs
+      --ignore-miss-warning <IGNORE_MISS_WARNING>
+          Ignore miss warnings whose import request matches any specified regexp
+      --ignore-skip-warning <IGNORE_SKIP_WARNING>
+          Ignore skip warnings whose skipped file matches any specified regexp
+      --group-by-package
+          Print dependencies and circulars grouped by nearest package.json
   -h, --help
           Print help
   -V, --version
@@ -148,10 +237,15 @@ Options:
 
 ## Usage as a package
 
-> Note: Native Rust/WASM programmatic bindings are still in progress. Calling the JS/TS API currently uses the bundled TypeScript implementation.
+> Note: Native Rust/WASM programmatic bindings are still in progress. Calling the JS/TS API currently uses the bundled TypeScript implementation (synced with upstream v4.3.0).
 
 ```typescript jsx
-import { parseDependencyTree, parseCircular, prettyCircular } from 'dpdm-fast';
+import {
+  defineConfig,
+  parseDependencyTree,
+  parseCircular,
+  prettyCircular,
+} from 'dpdm-fast';
 
 parseDependencyTree('./index', {
   /* options, see below */
@@ -163,31 +257,52 @@ parseDependencyTree('./index', {
 
 ### API Reference
 
-1. `parseDependencyTree(entries, option, output)`: parse dependencies for glob entries
+1. `parseDependencyTree(entries, option)`: parse dependencies for glob entries
 
    ```typescript jsx
-   /**
-    * @param entries - the glob entries to match
-    * @param options - the options, see below
-    */
    export declare function parseDependencyTree(
      entries: string | string[],
-     options: ParserOptions,
+     options: Partial<ParseOptions>,
    ): Promise<DependencyTree>;
 
-   /**
-    * the parse options
-    */
    export interface ParseOptions {
-      context: string;
-      extensions: string[];
-      js: string[];
-      include: RegExp;
-      exclude: RegExp;
-      tsconfig: string | undefined;
-      onProgress: (event: 'start' | 'end', target: string) => void;
-      transform: boolean;
-      skipDynamicImports: boolean;
+     cwd: string;
+     context: string;
+     extensions: string[];
+     js: string[];
+     include: RegExp;
+     exclude: RegExp;
+     tsconfig: string | undefined;
+     onProgress: (event: 'start' | 'end', target: string) => void;
+     transform: boolean;
+     skipDynamicImports: boolean;
+   }
+
+   export declare function defineConfig(config: Config): Config;
+
+   export interface Config {
+     files?: string | string[];
+     cwd?: string;
+     context?: string;
+     extensions?: string | string[];
+     js?: string | string[];
+     include?: string | RegExp;
+     exclude?: string | RegExp;
+     output?: string;
+     tree?: boolean;
+     circular?: boolean;
+     warning?: boolean;
+     tsconfig?: string;
+     transform?: boolean;
+     symbol?: boolean;
+     exitCode?: string;
+     progress?: boolean;
+     detectUnusedFilesFrom?: string;
+     skipDynamicImports?: 'tree' | 'circular';
+     skipImports?: string | string[];
+     groupByPackage?: boolean;
+     ignoreMissWarning?: string | string[];
+     ignoreSkipWarning?: string | string[];
    }
 
    export enum DependencyKind {
@@ -206,13 +321,26 @@ parseDependencyTree('./index', {
 
    // the parse tree result, key is file id, value is its dependencies
    // if file is ignored, it will be null
-   export type DependencyTree = Record<string, Dependency[] | null>;
+   export type DependencyTree = Record<string, ReadonlyArray<Dependency> | null>;
    ```
 
-2. `parseCircular(tree)`: parse circulars in dependency tree
+2. `groupDependencyTreeByPackage(tree, context)`: group dependencies by nearest `package.json`
 
    ```typescript jsx
-   export declare function parseCircular(tree: DependencyTree): string[][];
+   export declare function groupDependencyTreeByPackage(
+     tree: DependencyTree,
+     context: string,
+   ): DependencyTree;
+   ```
+
+3. `parseCircular(tree, skipDynamicImports, skipImports)`: parse circulars in dependency tree
+
+   ```typescript jsx
+   export declare function parseCircular(
+     tree: DependencyTree,
+     skipDynamicImports?: boolean,
+     skipImports?: readonly (readonly [string, string])[],
+   ): string[][];
    ```
 
 ## TODOs

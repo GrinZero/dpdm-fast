@@ -5,6 +5,9 @@ edition = "2021"
 license = "MIT"
 repository = "https://github.com/GrinZero/dpdm-fast"
 
+[lib]
+doctest = false
+
 [dependencies]
 clap = { version = "4.5.17", features = ["derive"] } # 用于命令行参数解析
 glob = "0.3"                                         # 用于文件路径匹配
@@ -19,10 +22,9 @@ swc_core = { version = "31.0.1", features = [
   "ecma_utils",
   "ecma_ast",
 ] }
-serde = "1.0"
+serde = { version = "1.0", features = ["derive"] }
 futures = "0.3"
 lazy_static = "1.5.0"
-cross = "0.2"
 spinoff = "0.8.0"
 colored = "2.1"
 dashmap = "6.1.0"

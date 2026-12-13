@@ -1,13 +1,32 @@
 use crate::parser::types::{IsModule, ParseOptions};
+use crate::utils::path::join_paths;
 use regex::Regex;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub fn normalize_ext_list(raw: &[String]) -> Vec<String> {
+    raw.iter()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| {
+            let trimmed = s.trim();
+            if trimmed.starts_with('.') {
+                trimmed.to_string()
+            } else {
+                format!(".{}", trimmed)
+            }
+        })
+        .collect()
+}
 
 pub fn normalize_options(options: Option<ParseOptions>) -> ParseOptions {
+    let current_dir = std::env::current_dir()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
     let mut new_options = ParseOptions {
-        context: std::env::current_dir()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned(),
+        cwd: current_dir.clone(),
+        context: String::new(),
         extensions: vec![
             "".to_string(),
             ".ts".to_string(),
@@ -34,52 +53,76 @@ pub fn normalize_options(options: Option<ParseOptions>) -> ParseOptions {
         is_module: IsModule::Unknown,
     };
 
-    // TODO: 目前打开之后无法处理混合模块
-    // let package_path = PathBuf::from(&new_options.context).join("package.json");
-    // if package_path.is_file() {
-    //     let package_json = fs::read_to_string(package_path).unwrap();
-    //     let package_json: serde_json::Value = serde_json::from_str(&package_json).unwrap();
-    //     if let Some(package_type) = package_json.get("type") {
-    //         new_options.is_module = IsModule::Bool(package_type == "module");
-    //     }
-    // }
-
     if let Some(opts) = options {
-        new_options.extensions.extend(opts.extensions);
+        if !opts.cwd.is_empty() {
+            new_options.cwd = opts.cwd;
+        }
         new_options.context = opts.context;
+        if !opts.extensions.is_empty() {
+            let mut exts = normalize_ext_list(&opts.extensions);
+            if !exts.contains(&"".to_string()) {
+                exts.insert(0, "".to_string());
+            }
+            new_options.extensions = exts;
+        }
+        if !opts.js.is_empty() {
+            new_options.js = normalize_ext_list(&opts.js);
+        }
         new_options.tsconfig = opts.tsconfig;
         new_options.transform = opts.transform;
         new_options.skip_dynamic_imports = opts.skip_dynamic_imports;
         new_options.progress = opts.progress;
         new_options.exclude = opts.exclude;
         new_options.include = opts.include;
-        new_options.js = opts.js;
         new_options.symbol = opts.symbol;
+        new_options.is_module = opts.is_module;
     }
 
     if !new_options.extensions.contains(&"".to_string()) {
         new_options.extensions.insert(0, "".to_string());
     }
 
-    new_options.context = PathBuf::from(new_options.context)
-        .canonicalize()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
+    // Resolve cwd to canonical absolute path
+    let cwd_abs = if Path::new(&new_options.cwd).is_absolute() {
+        PathBuf::from(&new_options.cwd)
+    } else {
+        join_paths(&[Path::new(&current_dir), Path::new(&new_options.cwd)])
+    };
+    let cwd_canonical = fs::canonicalize(&cwd_abs).unwrap_or(cwd_abs);
+    new_options.cwd = cwd_canonical.to_string_lossy().into_owned();
 
+    // Resolve context relative to cwd (defaults to cwd)
+    let ctx_abs = if new_options.context.is_empty() {
+        cwd_canonical.clone()
+    } else if Path::new(&new_options.context).is_absolute() {
+        PathBuf::from(&new_options.context)
+    } else {
+        join_paths(&[cwd_canonical.as_path(), Path::new(&new_options.context)])
+    };
+    let ctx_canonical = fs::canonicalize(&ctx_abs).unwrap_or(ctx_abs);
+    new_options.context = ctx_canonical.to_string_lossy().into_owned();
+
+    // Resolve tsconfig:
+    // - If omitted: use context/tsconfig.json if it exists; otherwise leave None so
+    //   TsConfigResolver discovers the nearest package tsconfig per source file.
+    // - If provided: resolve relative to cwd and verify it is a file.
     if new_options.tsconfig.is_none() {
-        let tsconfig_path = PathBuf::from(&new_options.context).join("tsconfig.json");
-        if tsconfig_path.is_file() {
-            new_options.tsconfig = Some(tsconfig_path.to_string_lossy().into_owned());
+        let default_tsconfig = ctx_canonical.join("tsconfig.json");
+        if default_tsconfig.is_file() {
+            new_options.tsconfig = Some(default_tsconfig.to_string_lossy().into_owned());
         }
     } else {
-        let tsconfig_path = PathBuf::from(new_options.tsconfig.as_ref().unwrap());
-        if !tsconfig_path.is_file() {
-            panic!(
-                "specified tsconfig \"{}\" is not a file",
-                tsconfig_path.display()
-            );
+        let raw_ts = new_options.tsconfig.as_ref().unwrap();
+        let ts_path = if Path::new(raw_ts).is_absolute() {
+            PathBuf::from(raw_ts)
+        } else {
+            join_paths(&[cwd_canonical.as_path(), Path::new(raw_ts)])
+        };
+        if !ts_path.is_file() {
+            panic!("specified tsconfig \"{}\" is not a file", raw_ts);
         }
+        let ts_canonical = fs::canonicalize(&ts_path).unwrap_or(ts_path);
+        new_options.tsconfig = Some(ts_canonical.to_string_lossy().into_owned());
     }
 
     new_options
