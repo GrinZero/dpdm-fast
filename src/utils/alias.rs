@@ -172,10 +172,19 @@ pub fn match_alias_pattern(source: &str, root: &str, alias: &str, path: &str) ->
 mod tests {
     use super::*;
 
+    fn norm(v: Option<String>) -> Option<String> {
+        v.map(|s| s.replace('\\', "/"))
+    }
+
     #[test]
     fn test_match_alias_pattern_with_wildcard() {
         assert_eq!(
-            match_alias_pattern("@/components/Button", "/User/App", "@/*", "./src/*"),
+            norm(match_alias_pattern(
+                "@/components/Button",
+                "/User/App",
+                "@/*",
+                "./src/*"
+            )),
             Some("/User/App/src/components/Button".to_string())
         );
     }
@@ -183,11 +192,16 @@ mod tests {
     #[test]
     fn test_match_alias_pattern_source_without_wildcard() {
         assert_eq!(
-            match_alias_pattern("./components/Button", "/User/App", "@/*", "./src/*"),
+            norm(match_alias_pattern(
+                "./components/Button",
+                "/User/App",
+                "@/*",
+                "./src/*"
+            )),
             None
         );
         assert_eq!(
-            match_alias_pattern("react", "/User/App", "@/*", "./src/*"),
+            norm(match_alias_pattern("react", "/User/App", "@/*", "./src/*")),
             None
         );
     }
@@ -195,12 +209,12 @@ mod tests {
     #[test]
     fn test_match_alias_pattern_with_long_alias() {
         assert_eq!(
-            match_alias_pattern(
+            norm(match_alias_pattern(
                 "@/components/Button",
                 "/User/App",
                 "@/components/*",
                 "./src/*"
-            ),
+            )),
             Some("/User/App/src/Button".to_string())
         );
     }
@@ -208,7 +222,12 @@ mod tests {
     #[test]
     fn test_match_alias_pattern_with_like_alias_in_path() {
         assert_eq!(
-            match_alias_pattern("@/components/Button_@/A.js", "/User/App", "@/*", "./src/*"),
+            norm(match_alias_pattern(
+                "@/components/Button_@/A.js",
+                "/User/App",
+                "@/*",
+                "./src/*"
+            )),
             Some("/User/App/src/components/Button_@/A.js".to_string())
         );
     }
@@ -216,7 +235,12 @@ mod tests {
     #[test]
     fn test_match_alias_pattern_with_all_match_regex() {
         assert_eq!(
-            match_alias_pattern("components/Button", "/User/App", "*", "./src/*"),
+            norm(match_alias_pattern(
+                "components/Button",
+                "/User/App",
+                "*",
+                "./src/*"
+            )),
             Some("/User/App/src/components/Button".to_string())
         );
     }

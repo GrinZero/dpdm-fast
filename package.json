@@ -42,7 +42,8 @@
     "scripts/dpdm.js"
   ],
   "bin": {
-    "dpdm": "scripts/dpdm.js"
+    "dpdm": "scripts/dpdm.js",
+    "dpdm-fast": "scripts/dpdm.js"
   },
   "sideEffects": false,
   "scripts": {

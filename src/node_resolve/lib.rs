@@ -560,149 +560,160 @@ mod tests {
     fn fixture(part: &str) -> PathBuf {
         env::current_dir().unwrap().join("fixtures").join(part)
     }
+    fn strip_verbatim(p: PathBuf) -> PathBuf {
+        let s = p.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            PathBuf::from(stripped)
+        } else {
+            p
+        }
+    }
+    fn assert_same_path(expected: PathBuf, actual: PathBuf) {
+        assert_eq!(strip_verbatim(expected), strip_verbatim(actual));
+    }
     fn resolve_fixture(target: &str) -> PathBuf {
         resolve_from(target, fixture("")).unwrap()
     }
 
     #[test]
     fn appends_extensions() {
-        assert_eq!(
+        assert_same_path(
             fixture("extensions/js-file.js"),
-            resolve_fixture("./extensions/js-file")
+            resolve_fixture("./extensions/js-file"),
         );
-        assert_eq!(
+        assert_same_path(
             fixture("extensions/json-file.json"),
-            resolve_fixture("./extensions/json-file")
+            resolve_fixture("./extensions/json-file"),
         );
-        assert_eq!(
+        assert_same_path(
             fixture("extensions/native-file.node"),
-            resolve_fixture("./extensions/native-file")
+            resolve_fixture("./extensions/native-file"),
         );
-        assert_eq!(
+        assert_same_path(
             fixture("extensions/other-file.ext"),
-            resolve_fixture("./extensions/other-file.ext")
+            resolve_fixture("./extensions/other-file.ext"),
         );
-        assert_eq!(
+        assert_same_path(
             fixture("extensions/no-ext"),
-            resolve_fixture("./extensions/no-ext")
+            resolve_fixture("./extensions/no-ext"),
         );
-        assert_eq!(
+        assert_same_path(
             fixture("extensions/other-file.ext"),
             Resolver::default()
                 .extensions(&[".ext"])
                 .with_basedir(fixture(""))
                 .resolve("./extensions/other-file")
-                .unwrap()
+                .unwrap(),
         );
-        assert_eq!(
+        assert_same_path(
             fixture("extensions/module.mjs"),
             Resolver::default()
                 .extensions(&[".mjs"])
                 .with_basedir(fixture(""))
                 .resolve("./extensions/module")
-                .unwrap()
+                .unwrap(),
         );
     }
 
     #[test]
     fn resolves_package_json() {
-        assert_eq!(
+        assert_same_path(
             fixture("package-json/main-file/whatever.js"),
-            resolve_fixture("./package-json/main-file")
+            resolve_fixture("./package-json/main-file"),
         );
-        assert_eq!(
+        assert_same_path(
             fixture("package-json/main-file-noext/whatever.js"),
-            resolve_fixture("./package-json/main-file-noext")
+            resolve_fixture("./package-json/main-file-noext"),
         );
-        assert_eq!(
+        assert_same_path(
             fixture("package-json/main-dir/subdir/index.js"),
-            resolve_fixture("./package-json/main-dir")
+            resolve_fixture("./package-json/main-dir"),
         );
-        assert_eq!(
+        assert_same_path(
             fixture("package-json/not-object/index.js"),
-            resolve_fixture("./package-json/not-object")
+            resolve_fixture("./package-json/not-object"),
         );
-        assert_eq!(
+        assert_same_path(
             fixture("package-json/invalid/index.js"),
-            resolve_fixture("./package-json/invalid")
+            resolve_fixture("./package-json/invalid"),
         );
-        assert_eq!(
+        assert_same_path(
             fixture("package-json/main-none/index.js"),
-            resolve_fixture("./package-json/main-none")
+            resolve_fixture("./package-json/main-none"),
         );
-        assert_eq!(
+        assert_same_path(
             fixture("package-json/main-file/whatever.js"),
             Resolver::default()
                 .main_fields(&["module", "main"])
                 .with_basedir(fixture(""))
                 .resolve("./package-json/main-file")
-                .unwrap()
+                .unwrap(),
         );
-        assert_eq!(
+        assert_same_path(
             fixture("package-json/module/index.mjs"),
             Resolver::default()
                 .extensions(&[".mjs", ".js"])
                 .main_fields(&["module", "main"])
                 .with_basedir(fixture(""))
                 .resolve("./package-json/module")
-                .unwrap()
+                .unwrap(),
         );
-        assert_eq!(
+        assert_same_path(
             fixture("package-json/module-main/main.mjs"),
             Resolver::default()
                 .extensions(&[".mjs", ".js"])
                 .main_fields(&["module", "main"])
                 .with_basedir(fixture(""))
                 .resolve("./package-json/module-main")
-                .unwrap()
+                .unwrap(),
         );
     }
 
     #[test]
     fn resolves_node_modules() {
-        assert_eq!(
+        assert_same_path(
             fixture("node-modules/same-dir/node_modules/a.js"),
-            resolve_from("a", fixture("node-modules/same-dir")).unwrap()
+            resolve_from("a", fixture("node-modules/same-dir")).unwrap(),
         );
-        assert_eq!(
+        assert_same_path(
             fixture("node-modules/parent-dir/node_modules/a/index.js"),
-            resolve_from("a", fixture("node-modules/parent-dir/src")).unwrap()
+            resolve_from("a", fixture("node-modules/parent-dir/src")).unwrap(),
         );
-        assert_eq!(
+        assert_same_path(
             fixture("node-modules/package-json/node_modules/dep/lib/index.js"),
-            resolve_from("dep", fixture("node-modules/package-json")).unwrap()
+            resolve_from("dep", fixture("node-modules/package-json")).unwrap(),
         );
-        assert_eq!(
+        assert_same_path(
             fixture("node-modules/walk/src/node_modules/not-ok/index.js"),
-            resolve_from("not-ok", fixture("node-modules/walk/src")).unwrap()
+            resolve_from("not-ok", fixture("node-modules/walk/src")).unwrap(),
         );
-        assert_eq!(
+        assert_same_path(
             fixture("node-modules/walk/node_modules/ok/index.js"),
-            resolve_from("ok", fixture("node-modules/walk/src")).unwrap()
+            resolve_from("ok", fixture("node-modules/walk/src")).unwrap(),
         );
     }
 
     #[test]
     fn preserves_symlinks() {
-        assert_eq!(
+        assert_same_path(
             fixture("symlink/node_modules/dep/main.js"),
             Resolver::default()
                 .preserve_symlinks(true)
                 .with_basedir(fixture("symlink"))
                 .resolve("dep")
-                .unwrap()
+                .unwrap(),
         );
     }
 
     #[test]
     fn does_not_preserve_symlinks() {
-        assert_eq!(
+        assert_same_path(
             fixture("symlink/linked/main.js"),
             Resolver::default()
                 .preserve_symlinks(false)
                 .with_basedir(fixture("symlink"))
                 .resolve("dep")
-                .unwrap()
+                .unwrap(),
         );
     }
 
@@ -710,7 +721,7 @@ mod tests {
     fn resolves_absolute_specifier() {
         let full_path = fixture("extensions/js-file");
         let id = full_path.to_str().unwrap();
-        assert_eq!(fixture("extensions/js-file.js"), resolve(id).unwrap());
+        assert_same_path(fixture("extensions/js-file.js"), resolve(id).unwrap());
     }
 
     #[test]
