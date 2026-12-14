@@ -20,7 +20,7 @@ use regex::Regex;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -99,8 +99,12 @@ struct Args {
     tsconfig: Option<String>,
 
     /// Transform typescript modules to javascript before analyze
-    #[arg(short = 'T', long, action = ArgAction::SetTrue)]
+    #[arg(short = 'T', long, action = ArgAction::SetTrue, overrides_with = "no_transform")]
     transform: bool,
+
+    /// Do not transform TypeScript before analysis
+    #[arg(long, action = ArgAction::SetTrue, overrides_with = "transform")]
+    no_transform: bool,
 
     /// Exit with specified code (CASE:CODE, e.g. circular:1)
     #[arg(long)]
@@ -512,6 +516,51 @@ fn fast_glob_unused(pattern: &str, cwd: &Path, fs_cache: &FsCache) -> Vec<PathBu
         .collect()
 }
 
+// Upstream dpdm also takes explicit boolean values, such as "--tree false"
+// and "-T true". Normalize those forms before clap so the values don't become
+// bogus input files. Leave bare flags, other options, and arguments after "--" alone.
+fn normalize_boolean_args(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    let mut args = args.into_iter().peekable();
+    let mut normalized = Vec::new();
+    normalized.extend(args.next()); // program name
+    while let Some(arg) = args.next() {
+        if arg == OsStr::new("--") {
+            normalized.push(arg);
+            normalized.extend(args);
+            break;
+        }
+        let Some(raw) = arg.to_str() else {
+            normalized.push(arg);
+            continue;
+        };
+        let (flag, inline) = raw
+            .split_once('=')
+            .map_or((raw, None), |(flag, value)| (flag, Some(value)));
+        let names = match flag {
+            "--tree" => Some(("--tree", "--no-tree")),
+            "--warning" => Some(("--warning", "--no-warning")),
+            "--circular" => Some(("--circular", "--no-circular")),
+            "--progress" => Some(("--progress", "--no-progress")),
+            "-T" | "--transform" => Some(("--transform", "--no-transform")),
+            _ => None,
+        };
+        let Some((enable, disable)) = names else {
+            normalized.push(arg);
+            continue;
+        };
+        let value = inline.or_else(|| args.peek().and_then(|next| next.to_str()));
+        if let Some(value @ ("true" | "false")) = value {
+            normalized.push(OsString::from(if value == "true" { enable } else { disable }));
+            if inline.is_none() {
+                args.next();
+            }
+        } else {
+            normalized.push(arg);
+        }
+    }
+    normalized
+}
+
 pub fn run_cli<I, T>(raw_args: I) -> i32
 where
     I: IntoIterator<Item = T>,
@@ -519,7 +568,7 @@ where
 {
     let profile = std::env::var_os("DPDM_PROFILE").is_some();
     let t_main = Instant::now();
-    let args = match Args::try_parse_from(raw_args) {
+    let args = match Args::try_parse_from(normalize_boolean_args(raw_args.into_iter().map(Into::into))) {
         Ok(a) => a,
         Err(e) => {
             let _ = e.print();
@@ -644,7 +693,7 @@ where
         default_progress_enabled(),
     );
     let group_by_package = args.group_by_package || config.group_by_package.unwrap_or(false);
-    let transform = args.transform || config.transform.unwrap_or(false);
+    let transform = resolve_bool_flag(args.transform, args.no_transform, config.transform, false);
     let symbol = args.symbol || config.symbol.unwrap_or(false);
 
     let skip_dynamic_imports = args
