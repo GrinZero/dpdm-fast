@@ -1,6 +1,6 @@
 [package]
 name = "dpdm"
-version = "2.0.0-beta.0"
+version = "2.0.0-beta.1"
 edition = "2021"
 rust-version = "1.80"
 license = "MIT"
