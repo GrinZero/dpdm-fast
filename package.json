@@ -82,14 +82,6 @@
     "vitest": "^4.0.18"
   },
   "dependencies": {},
-  "optionalDependencies": {
-    "dpdm-fast-darwin-arm64": "2.0.0-beta.0",
-    "dpdm-fast-darwin-x64": "2.0.0-beta.0",
-    "dpdm-fast-linux-x64-gnu": "2.0.0-beta.0",
-    "dpdm-fast-linux-x64-musl": "2.0.0-beta.0",
-    "dpdm-fast-linux-arm64-gnu": "2.0.0-beta.0",
-    "dpdm-fast-linux-arm64-musl": "2.0.0-beta.0"
-  },
   "lint-staged": {
     "**/*": "prettier --write --ignore-unknown"
   },

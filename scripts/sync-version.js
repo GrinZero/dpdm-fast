@@ -3,7 +3,6 @@
 
 const fs = require('fs');
 const path = require('path');
-const { PLATFORMS } = require('./platforms');
 
 const repoRoot = path.resolve(__dirname, '..');
 const pkgJsonPath = path.join(repoRoot, 'package.json');
@@ -20,23 +19,11 @@ if (arg === '--check') {
   const pkg = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
   const cargo = fs.readFileSync(cargoTomlPath, 'utf8');
   const cargoVer = readCargoVersion(cargo);
-  const errors = [];
 
   if (cargoVer !== pkg.version) {
-    errors.push(`Cargo.toml version (${cargoVer}) !== package.json version (${pkg.version})`);
-  }
-
-  const optDeps = pkg.optionalDependencies || {};
-  for (const p of PLATFORMS) {
-    if (optDeps[p.pkg] !== pkg.version) {
-      errors.push(
-        `optionalDependencies["${p.pkg}"] (${optDeps[p.pkg]}) !== package.json version (${pkg.version})`,
-      );
-    }
-  }
-
-  if (errors.length > 0) {
-    console.error('Version mismatch detected:\n' + errors.map((e) => `  - ${e}`).join('\n'));
+    console.error(
+      `Version mismatch detected:\n  - Cargo.toml version (${cargoVer}) !== package.json version (${pkg.version})`,
+    );
     process.exit(1);
   }
   console.log(`All manifests synchronized at v${pkg.version}`);
@@ -56,9 +43,6 @@ if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(nextVersion)) {
 
 const pkg = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
 pkg.version = nextVersion;
-pkg.optionalDependencies = Object.fromEntries(
-  PLATFORMS.map((p) => [p.pkg, nextVersion]),
-);
 fs.writeFileSync(pkgJsonPath, JSON.stringify(pkg, null, 2) + '\n');
 
 const cargo = fs.readFileSync(cargoTomlPath, 'utf8');
@@ -68,4 +52,4 @@ const updatedCargo = cargo.replace(
 );
 fs.writeFileSync(cargoTomlPath, updatedCargo);
 
-console.log(`Synchronized package.json, optionalDependencies, and Cargo.toml to ${nextVersion}`);
+console.log(`Synchronized package.json and Cargo.toml to ${nextVersion}`);

@@ -251,10 +251,10 @@ jobs:
           done
 
       - name: Install JS deps & build main package
-        run: pnpm install --no-optional --no-frozen-lockfile && pnpm run build
+        run: pnpm install --frozen-lockfile && pnpm run build
 
-      - name: Stage all enabled platform packages
-        run: node scripts/stage-platform-packages.js --strict
+      - name: Stage all enabled platform packages & inject root optionalDependencies
+        run: node scripts/stage-platform-packages.js --strict --inject-optional-deps
 
       - name: Smoke test current-platform addon & CLI
         run: |

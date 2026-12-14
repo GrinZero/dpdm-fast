@@ -11,6 +11,7 @@ const args = process.argv.slice(2);
 let artifactsDir = path.join(repoRoot, 'native');
 let outDir = path.join(repoRoot, 'npm');
 let strict = false;
+let injectOptionalDeps = false;
 
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--artifacts-dir' && args[i + 1]) {
@@ -19,6 +20,8 @@ for (let i = 0; i < args.length; i++) {
     outDir = path.resolve(repoRoot, args[++i]);
   } else if (args[i] === '--strict') {
     strict = true;
+  } else if (args[i] === '--inject-optional-deps') {
+    injectOptionalDeps = true;
   }
 }
 
@@ -100,3 +103,15 @@ if (stagedCount === 0) {
 }
 
 console.log(`Staged ${stagedCount} platform package(s) into ${path.relative(repoRoot, outDir)}/`);
+
+if (injectOptionalDeps) {
+  const pkgPath = path.join(repoRoot, 'package.json');
+  const nextPkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+  nextPkg.optionalDependencies = Object.fromEntries(
+    PLATFORMS.map((p) => [p.pkg, nextPkg.version]),
+  );
+  fs.writeFileSync(pkgPath, JSON.stringify(nextPkg, null, 2) + '\n');
+  console.log(
+    `Injected ${PLATFORMS.length} optionalDependencies into package.json for v${nextPkg.version}`,
+  );
+}

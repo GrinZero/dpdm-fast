@@ -44,7 +44,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Install JS dependencies
-        run: pnpm install --no-optional --no-frozen-lockfile
+        run: pnpm install --frozen-lockfile
 
       - name: Run Rust tests
         run: cargo test --locked
