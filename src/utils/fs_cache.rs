@@ -91,7 +91,7 @@ impl DirEntries {
     #[inline]
     pub fn canonical_dir(&self, raw_dir: &Path) -> Option<&Path> {
         self.canonical
-            .get_or_init(|| fs::canonicalize(raw_dir).ok())
+            .get_or_init(|| crate::utils::path::canonicalize_clean(raw_dir).ok())
             .as_deref()
     }
 
@@ -188,7 +188,7 @@ impl FsCache {
         if let Some(entry) = self.symlink_canon.get(path) {
             return entry.value().clone();
         }
-        let canon = fs::canonicalize(path).ok();
+        let canon = crate::utils::path::canonicalize_clean(path).ok();
         self.symlink_canon.insert(path.to_path_buf(), canon.clone());
         canon
     }
@@ -345,7 +345,7 @@ impl FsCache {
                 }
             }
         }
-        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        crate::utils::path::canonicalize_clean(path).unwrap_or_else(|_| path.to_path_buf())
     }
 
     /// Read and cache minimal `package.json` metadata (`name`, `module`, `main`).

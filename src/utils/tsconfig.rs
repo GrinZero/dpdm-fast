@@ -301,7 +301,8 @@ fn parse_single_project_cached(
 ) -> Option<RawParsedProject> {
     let full_path = match fs_cache {
         Some(fc) => fc.canonicalize(tsconfig_path),
-        None => fs::canonicalize(tsconfig_path).unwrap_or_else(|_| join_paths(&[tsconfig_path])),
+        None => crate::utils::path::canonicalize_clean(tsconfig_path)
+            .unwrap_or_else(|_| join_paths(&[tsconfig_path])),
     };
 
     if let Some(cached) = parsed_cache.get(&full_path) {
@@ -422,7 +423,8 @@ fn load_tsconfig_projects_with_cache(
     ) {
         let full_path = match fs_cache {
             Some(fc) => fc.canonicalize(current),
-            None => fs::canonicalize(current).unwrap_or_else(|_| join_paths(&[current])),
+            None => crate::utils::path::canonicalize_clean(current)
+                .unwrap_or_else(|_| join_paths(&[current])),
         };
         if !seen.insert(full_path.clone()) {
             return;
@@ -478,7 +480,8 @@ pub fn load_tsconfig_projects(tsconfig_path: &Path) -> Vec<TsConfigProject> {
 }
 
 pub fn find_nearest_tsconfig(context_dir: &Path) -> Option<PathBuf> {
-    let mut current = fs::canonicalize(context_dir).unwrap_or_else(|_| join_paths(&[context_dir]));
+    let mut current = crate::utils::path::canonicalize_clean(context_dir)
+        .unwrap_or_else(|_| join_paths(&[context_dir]));
     loop {
         let candidate = current.join("tsconfig.json");
         if candidate.is_file() {

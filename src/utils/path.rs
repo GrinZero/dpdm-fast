@@ -31,6 +31,11 @@ pub fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
     }
 }
 
+#[inline]
+pub fn canonicalize_clean(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path).map(strip_windows_verbatim)
+}
+
 /// Fast lexical join of a normalized absolute Unix/slash path `base` and a relative/absolute `rel`.
 /// Falls back to `join_paths` for Windows prefixes or unusual paths.
 pub fn fast_join_path(base: &Path, rel: &str) -> PathBuf {

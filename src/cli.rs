@@ -544,7 +544,7 @@ where
             } else {
                 join_paths(&[&process_cwd, Path::new(cwd)])
             };
-            fs::canonicalize(&p).unwrap_or(p)
+            crate::utils::path::canonicalize_clean(&p).unwrap_or(p)
         }
         None => process_cwd.clone(),
     };
@@ -616,7 +616,7 @@ where
         } else {
             join_paths(&[&process_cwd, Path::new(&cwd_raw)])
         };
-        fs::canonicalize(&p).unwrap_or(p)
+        crate::utils::path::canonicalize_clean(&p).unwrap_or(p)
     };
     let cwd = cwd_path.to_string_lossy().into_owned();
 
@@ -628,7 +628,7 @@ where
             } else {
                 join_paths(&[&cwd_path, Path::new(&ctx)])
             };
-            fs::canonicalize(&p).unwrap_or(p)
+            crate::utils::path::canonicalize_clean(&p).unwrap_or(p)
         }
         None => cwd_path.clone(),
     };
