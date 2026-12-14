@@ -328,7 +328,7 @@ import './ignored_part.customjs';
             "--js",
             "customjs,.mts",
             "--include",
-            "workspace/src/",
+            r"workspace[\\/]src[\\/]",
             "--exclude",
             "ignored_part",
             "--no-tree",
@@ -600,6 +600,7 @@ fn progress_bar_upstream_alignment_and_stream_isolation() {
         .env_remove("LC_ALL")
         .env_remove("LC_CTYPE")
         .env("LANG", "en_US.UTF-8")
+        .env("WT_SESSION", "1")
         .args(["src/index.ts", "--no-tree", "--no-circular", "--no-warning"])
         .output()
         .unwrap();
@@ -628,6 +629,7 @@ fn progress_bar_upstream_alignment_and_stream_isolation() {
         .env("CI", "true")
         .env_remove("LC_ALL")
         .env("LANG", "en_US.UTF-8")
+        .env("WT_SESSION", "1")
         .args([
             "src/index.ts",
             "--no-progress",
@@ -642,10 +644,15 @@ fn progress_bar_upstream_alignment_and_stream_isolation() {
     assert!(stderr_ci.contains("✔ [3/3] Analyze done!"), "got: {:?}", stderr_ci);
     assert!(!stderr_ci.contains("\x1b[?25l"));
 
-    // 3. ASCII fallback under POSIX/C locale (`√` instead of `✔`)
+    // 3. ASCII fallback under POSIX/C locale / non-Unicode Windows console (`√` instead of `✔`)
     let out_ascii = Command::new(bin_path())
         .current_dir(&dir)
         .env("LC_ALL", "C")
+        .env_remove("WT_SESSION")
+        .env_remove("TERMINUS_SUBLIME")
+        .env_remove("TERM_PROGRAM")
+        .env_remove("TERM")
+        .env_remove("ConEmuTask")
         .args(["src/index.ts", "--no-tree", "--no-circular", "--no-warning"])
         .output()
         .unwrap();
@@ -662,6 +669,7 @@ fn progress_bar_upstream_alignment_and_stream_isolation() {
         .current_dir(&dir)
         .env_remove("LC_ALL")
         .env("LANG", "en_US.UTF-8")
+        .env("WT_SESSION", "1")
         .args(["src/does-not-exist.ts"])
         .output()
         .unwrap();
@@ -683,6 +691,7 @@ fn progress_bar_upstream_alignment_and_stream_isolation() {
         .current_dir(&dir)
         .env_remove("LC_ALL")
         .env("LANG", "en_US.UTF-8")
+        .env("WT_SESSION", "1")
         .args(["--progress"])
         .output()
         .unwrap();
