@@ -11,6 +11,29 @@ where
     serializer.serialize_str(&regex.to_string())
 }
 
+#[derive(Clone)]
+pub struct ProgressCallback(pub Arc<dyn Fn(&str, &str) + Send + Sync>);
+
+impl ProgressCallback {
+    pub fn new<F>(f: F) -> Self
+    where
+        F: Fn(&str, &str) + Send + Sync + 'static,
+    {
+        Self(Arc::new(f))
+    }
+
+    #[inline]
+    pub fn emit(&self, event: &str, target: &str) {
+        (self.0)(event, target);
+    }
+}
+
+impl std::fmt::Debug for ProgressCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProgressCallback(..)")
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub enum IsModule {
     Bool(bool),
@@ -30,11 +53,50 @@ pub struct ParseOptions {
     pub tsconfig: Option<String>,
     #[serde(skip)]
     pub progress: Option<Progress>,
+    #[serde(skip)]
+    pub on_progress: Option<ProgressCallback>,
 
     pub symbol: bool,
     pub transform: bool,
     pub skip_dynamic_imports: bool,
     pub is_module: IsModule, // 是否是 ESM 模块
+}
+
+impl Default for ParseOptions {
+    fn default() -> Self {
+        let current_dir = std::env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Self {
+            cwd: current_dir,
+            context: String::new(),
+            extensions: vec![
+                "".to_string(),
+                ".ts".to_string(),
+                ".tsx".to_string(),
+                ".mjs".to_string(),
+                ".js".to_string(),
+                ".jsx".to_string(),
+                ".json".to_string(),
+            ],
+            js: vec![
+                ".ts".to_string(),
+                ".tsx".to_string(),
+                ".mjs".to_string(),
+                ".js".to_string(),
+                ".jsx".to_string(),
+            ],
+            include: Regex::new(".*").unwrap(),
+            exclude: Regex::new("node_modules").unwrap(),
+            tsconfig: None,
+            progress: None,
+            on_progress: None,
+            symbol: false,
+            transform: false,
+            skip_dynamic_imports: false,
+            is_module: IsModule::Unknown,
+        }
+    }
 }
 
 #[derive(Debug, serde::Serialize, Clone)]

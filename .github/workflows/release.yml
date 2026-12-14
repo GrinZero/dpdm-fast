@@ -1,0 +1,316 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build and stage artifacts without publishing to npm or GitHub Releases'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - id: meta
+        run: |
+          node scripts/sync-version.js --check
+          PKG_VER=$(node -p "require('./package.json').version")
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG_VER="${GITHUB_REF_NAME#v}"
+            if [[ "$TAG_VER" != "$PKG_VER" ]]; then
+              echo "Tag version ($TAG_VER) does not match package.json version ($PKG_VER)" >&2
+              exit 1
+            fi
+          fi
+          echo "version=$PKG_VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$PKG_VER" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.triple }})
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - triple: aarch64-apple-darwin
+            os: macos-14
+            use_zigbuild: false
+            archive_ext: tar.xz
+          - triple: x86_64-apple-darwin
+            os: macos-14
+            use_zigbuild: false
+            archive_ext: tar.xz
+          - triple: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            use_zigbuild: true
+            zig_target: x86_64-unknown-linux-gnu.2.28
+            archive_ext: tar.xz
+          - triple: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            use_zigbuild: true
+            zig_target: x86_64-unknown-linux-musl
+            archive_ext: tar.xz
+          - triple: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            use_zigbuild: true
+            zig_target: aarch64-unknown-linux-gnu.2.28
+            archive_ext: tar.xz
+          - triple: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            use_zigbuild: true
+            zig_target: aarch64-unknown-linux-musl
+            archive_ext: tar.xz
+          - triple: x86_64-pc-windows-msvc
+            os: windows-latest
+            use_zigbuild: false
+            archive_ext: zip
+          - triple: aarch64-pc-windows-msvc
+            os: windows-latest
+            use_zigbuild: false
+            archive_ext: zip
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.triple }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.triple }}
+
+      - name: Install Zig & cargo-zigbuild (Linux cross-targets with glibc 2.28 floor)
+        if: matrix.use_zigbuild
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.0
+
+      - name: Install cargo-zigbuild
+        if: matrix.use_zigbuild
+        uses: taiki-e/install-action@cargo-zigbuild
+
+      - name: Build standalone CLI binary (Unix / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ matrix.use_zigbuild }}" == "true" ]]; then
+            cargo zigbuild --release --locked --bin dpdm --target "${{ matrix.zig_target }}"
+          else
+            cargo build --release --locked --bin dpdm --target "${{ matrix.triple }}"
+          fi
+          BIN="target/${{ matrix.triple }}/release/dpdm"
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            strip "$BIN" || true
+          fi
+          mkdir -p dist-release
+          tar -C "$(dirname "$BIN")" -cf - dpdm | xz -9e -c > "dist-release/dpdm-${{ matrix.triple }}.tar.xz"
+          ls -lh "$BIN" "dist-release/dpdm-${{ matrix.triple }}.tar.xz"
+
+      - name: Build standalone CLI binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --release --locked --bin dpdm --target "${{ matrix.triple }}"
+          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
+          Compress-Archive -Path "target/${{ matrix.triple }}/release/dpdm.exe" -DestinationPath "dist-release/dpdm-${{ matrix.triple }}.zip" -CompressionLevel Optimal -Force
+          Get-Item "target/${{ matrix.triple }}/release/dpdm.exe", "dist-release/dpdm-${{ matrix.triple }}.zip" | Format-Table Name, Length
+
+      - name: Build N-API addon (Unix / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "native/${{ matrix.triple }}"
+          if [[ "${{ matrix.use_zigbuild }}" == "true" ]]; then
+            if [[ "${{ matrix.triple }}" == *"linux-musl"* ]]; then
+              RUSTFLAGS="-C target-feature=-crt-static" cargo zigbuild --release --locked --lib --features napi --target "${{ matrix.zig_target }}"
+            else
+              cargo zigbuild --release --locked --lib --features napi --target "${{ matrix.zig_target }}"
+            fi
+            cp "target/${{ matrix.triple }}/release/libdpdm.so" "native/${{ matrix.triple }}/dpdm.node"
+          else
+            node scripts/build-native.js --release --target "${{ matrix.triple }}"
+          fi
+          ls -lh "native/${{ matrix.triple }}/dpdm.node"
+
+      - name: Build N-API addon (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          node scripts/build-native.js --release --target "${{ matrix.triple }}"
+          Get-Item "native/${{ matrix.triple }}/dpdm.node" | Format-Table Name, Length
+
+      - name: Upload N-API addon artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: addon-${{ matrix.triple }}
+          path: native/${{ matrix.triple }}/dpdm.node
+          if-no-files-found: error
+
+      - name: Upload standalone release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.triple }}
+          path: dist-release/dpdm-${{ matrix.triple }}.${{ matrix.archive_ext }}
+          if-no-files-found: error
+
+  publish-npm:
+    name: Publish npm Packages (OIDC Trusted Publishing)
+    needs: [verify, build]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Verify npm CLI supports OIDC Trusted Publishing (>= 11.5.1)
+        run: |
+          set -euo pipefail
+          echo "Node: $(node -v), npm: $(npm -v)"
+          node -e '
+            const [maj, min, pat] = require("child_process")
+              .execSync("npm -v", { encoding: "utf8" })
+              .trim()
+              .split(".")
+              .map(Number);
+            const ok = maj > 11 || (maj === 11 && (min > 5 || (min === 5 && pat >= 1)));
+            if (!ok) process.exit(1);
+          ' || npm install -g npm@latest
+
+      - name: Download all N-API platform addons
+        uses: actions/download-artifact@v4
+        with:
+          pattern: addon-*
+          path: artifacts-addons
+
+      - name: Layout platform addons for staging
+        run: |
+          set -euo pipefail
+          for dir in artifacts-addons/addon-*; do
+            triple="${dir#artifacts-addons/addon-}"
+            mkdir -p "native/$triple"
+            cp "$dir/dpdm.node" "native/$triple/dpdm.node"
+          done
+
+      - name: Install JS deps & build main package
+        run: pnpm install --frozen-lockfile && pnpm run build
+
+      - name: Stage all 8 platform packages
+        run: node scripts/stage-platform-packages.js --strict
+
+      - name: Smoke test current-platform addon & CLI
+        run: |
+          pnpm run test:ts
+          node scripts/dpdm.js --version
+
+      - name: Publish platform packages to npm via OIDC
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.verify.outputs.version }}"
+          for pkg_dir in npm/dpdm-fast-*; do
+            pkg_name=$(basename "$pkg_dir")
+            if npm view "${pkg_name}@${VERSION}" version >/dev/null 2>&1; then
+              echo "Skipping ${pkg_name}@${VERSION} (already published)"
+            else
+              echo "Publishing ${pkg_name}@${VERSION} via OIDC..."
+              (cd "$pkg_dir" && npm publish --provenance --access public)
+            fi
+          done
+
+      - name: Publish main dpdm-fast package to npm via OIDC
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.verify.outputs.version }}"
+          if npm view "dpdm-fast@${VERSION}" version >/dev/null 2>&1; then
+            echo "Skipping dpdm-fast@${VERSION} (already published)"
+          else
+            echo "Publishing dpdm-fast@${VERSION} via OIDC..."
+            npm publish --provenance --access public
+          fi
+
+  github-release:
+    name: Create GitHub Release & Attestations
+    needs: [verify, build]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Download standalone release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt & Homebrew Formula
+        run: |
+          set -euo pipefail
+          (cd release-assets && sha256sum dpdm-* > SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
+          node scripts/generate-homebrew-formula.js \
+            --version "${{ needs.verify.outputs.version }}" \
+            --checksums release-assets/SHA256SUMS.txt \
+            --out release-assets/dpdm-fast.rb
+
+      - name: Generate SLSA Build Provenance Attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'release-assets/dpdm-*'
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.verify.outputs.tag }}
+          name: dpdm-fast ${{ needs.verify.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            release-assets/dpdm-*.tar.xz
+            release-assets/dpdm-*.zip
+            release-assets/SHA256SUMS.txt
+            release-assets/dpdm-fast.rb

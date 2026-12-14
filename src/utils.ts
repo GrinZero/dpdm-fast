@@ -3,33 +3,16 @@
  * @since 2019-07-17 18:45:32
  */
 
-import chalk from 'chalk';
-import fs from 'fs-extra';
-import * as G from 'glob';
-import { builtinModules } from 'module';
-import path from 'path';
-import { DependencyKind } from './consts';
-import {
-  Dependency,
-  DependencyTree,
-  ParseOptions,
-  WarningOptions,
-} from './types';
-
-const allBuiltins = new Set(builtinModules);
+import { getNativeBinding, NativeParseOptions } from './native';
+import type { DependencyTree, ParseOptions, WarningOptions } from './types';
 
 export type SkippedImport = readonly [string, string];
 
-function createSkippedImportsRegExp(
-  skipImports: readonly SkippedImport[],
-): RegExp {
-  if (skipImports.length === 0) {
-    return /$./;
-  }
-  return new RegExp(
-    `^(?:${skipImports.map((item) => item.join(':')).join('|')})$`,
-  );
-}
+export type Resolver = (
+  context: string,
+  request: string,
+  extensions: string[],
+) => Promise<string | null>;
 
 export const defaultOptions: ParseOptions = {
   cwd: process.cwd(),
@@ -38,10 +21,10 @@ export const defaultOptions: ParseOptions = {
   js: ['.ts', '.tsx', '.mjs', '.js', '.jsx'],
   include: /.*/,
   exclude: /node_modules/,
-  tsconfig: void 0,
+  tsconfig: undefined,
   transform: false,
   skipDynamicImports: false,
-  onProgress: () => void 0,
+  onProgress: () => undefined,
 };
 
 export const defaultWarningOptions: WarningOptions = {
@@ -49,136 +32,72 @@ export const defaultWarningOptions: WarningOptions = {
   ignoreSkipWarnings: [],
 };
 
-export function normalizeOptions(options: Partial<ParseOptions>): ParseOptions {
-  const newOptions = { ...defaultOptions, ...options };
-  newOptions.cwd = path.resolve(options.cwd || process.cwd());
-  newOptions.context = path.resolve(newOptions.cwd, options.context || '.');
-  if (newOptions.extensions.indexOf('') < 0) {
-    newOptions.extensions.unshift('');
+export function normalizeOptions(
+  options: Partial<ParseOptions> = {},
+): ParseOptions {
+  const nativeOpts: NativeParseOptions = {};
+  if (options.cwd !== undefined) {
+    nativeOpts.cwd = options.cwd;
   }
-  if (options.tsconfig === void 0) {
-    try {
-      const tsconfig = path.join(newOptions.context, 'tsconfig.json');
-      const stat = fs.statSync(tsconfig);
-      if (stat.isFile()) {
-        newOptions.tsconfig = tsconfig;
-      }
-    } catch {}
-  } else {
-    const tsconfig = path.resolve(newOptions.cwd, options.tsconfig);
-    let stat: fs.Stats | undefined;
-    try {
-      stat = fs.statSync(tsconfig);
-    } catch {}
-    if (!stat || !stat.isFile()) {
-      throw new Error(`specified tsconfig "${options.tsconfig}" is not a file`);
-    }
-    newOptions.tsconfig = tsconfig;
+  if (options.context !== undefined) {
+    nativeOpts.context = options.context;
   }
-  return newOptions;
+  if (options.extensions !== undefined) {
+    nativeOpts.extensions = options.extensions;
+  }
+  if (options.js !== undefined) {
+    nativeOpts.js = options.js;
+  }
+  if (options.include !== undefined) {
+    nativeOpts.include = options.include.source;
+  }
+  if (options.exclude !== undefined) {
+    nativeOpts.exclude = options.exclude.source;
+  }
+  if (options.tsconfig !== undefined) {
+    nativeOpts.tsconfig = options.tsconfig;
+  }
+  if (options.transform !== undefined) {
+    nativeOpts.transform = options.transform;
+  }
+  if (options.skipDynamicImports !== undefined) {
+    nativeOpts.skipDynamicImports = options.skipDynamicImports;
+  }
+
+  const normalized = getNativeBinding().normalizeOptions(nativeOpts);
+  return {
+    cwd: normalized.cwd,
+    context: normalized.context,
+    extensions: normalized.extensions,
+    js: normalized.js,
+    include: options.include ?? new RegExp(normalized.include),
+    exclude: options.exclude ?? new RegExp(normalized.exclude),
+    tsconfig: normalized.tsconfig ?? undefined,
+    transform: normalized.transform,
+    skipDynamicImports: normalized.skipDynamicImports,
+    onProgress: options.onProgress ?? defaultOptions.onProgress,
+  };
 }
 
-export function globFiles(pattern: string, cwd: string): Promise<string[]> {
-  return G.glob(pattern, {
-    cwd,
-    windowsPathsNoEscape: pattern.includes('\\'),
-  });
+export async function globFiles(
+  pattern: string,
+  cwd: string,
+): Promise<string[]> {
+  return getNativeBinding().globFiles(pattern, cwd);
 }
 
 export async function appendSuffix(
   request: string,
   extensions: string[],
 ): Promise<string | null> {
-  for (const ext of extensions) {
-    try {
-      const stat = await fs.stat(request + ext);
-      if (stat.isFile()) {
-        return request + ext;
-      }
-    } catch {}
-  }
-  try {
-    const stat = await fs.stat(request);
-    if (stat.isDirectory()) {
-      return appendSuffix(path.join(request, 'index'), extensions);
-    }
-  } catch {}
-  return null;
+  return getNativeBinding().appendSuffix(request, extensions);
 }
 
-export type Resolver = (
-  context: string,
-  request: string,
-  extensions: string[],
-) => Promise<string | null>;
-
 export function createCachedSimpleResolver(): Resolver {
-  const statCache = new Map<string, 'file' | 'dir' | 'none'>();
-  const pkgCache = new Map<string, any>();
-
-  async function statKind(p: string): Promise<'file' | 'dir' | 'none'> {
-    const cached = statCache.get(p);
-    if (cached !== void 0) {
-      return cached;
-    }
-    try {
-      const stat = await fs.stat(p);
-      const kind = stat.isFile() ? 'file' : stat.isDirectory() ? 'dir' : 'none';
-      statCache.set(p, kind);
-      return kind;
-    } catch {
-      statCache.set(p, 'none');
-      return 'none';
-    }
-  }
-
-  async function cachedAppendSuffix(
-    request: string,
-    extensions: string[],
-  ): Promise<string | null> {
-    for (let i = 0; i < extensions.length; i++) {
-      const candidate = request + extensions[i];
-      if ((await statKind(candidate)) === 'file') {
-        return candidate;
-      }
-    }
-    if ((await statKind(request)) === 'dir') {
-      return cachedAppendSuffix(path.join(request, 'index'), extensions);
-    }
-    return null;
-  }
-
+  const { NativeCachedResolver } = getNativeBinding();
+  const resolver = new NativeCachedResolver();
   return async (context: string, request: string, extensions: string[]) => {
-    if (path.isAbsolute(request)) {
-      return cachedAppendSuffix(request, extensions);
-    }
-    if (request.charCodeAt(0) === 46 /* '.' */) {
-      return cachedAppendSuffix(path.join(context, request), extensions);
-    }
-    if (allBuiltins.has(request)) {
-      return request;
-    }
-    const nodePath = { paths: [context] };
-    try {
-      const pkgPath = require.resolve(
-        path.join(request, 'package.json'),
-        nodePath,
-      );
-      let pkgJson = pkgCache.get(pkgPath);
-      if (pkgJson === void 0) {
-        pkgJson = await fs.readJSON(pkgPath);
-        pkgCache.set(pkgPath, pkgJson);
-      }
-      const id = path.join(
-        path.dirname(pkgPath),
-        pkgJson.module || pkgJson.main,
-      );
-      return cachedAppendSuffix(id, extensions);
-    } catch {}
-    try {
-      return require.resolve(request, nodePath);
-    } catch {}
-    return null;
+    return resolver.resolve(context, request, extensions);
   };
 }
 
@@ -187,426 +106,99 @@ export const simpleResolver: Resolver = async (
   request: string,
   extensions: string[],
 ) => {
-  if (path.isAbsolute(request)) {
-    return appendSuffix(request, extensions);
-  }
-  if (request.charAt(0) === '.') {
-    return appendSuffix(path.join(context, request), extensions);
-  }
-  // is package
-  const nodePath = { paths: [context] };
-  try {
-    const pkgPath = require.resolve(
-      path.join(request, 'package.json'),
-      nodePath,
-    );
-    const pkgJson = await fs.readJSON(pkgPath);
-    const id = path.join(path.dirname(pkgPath), pkgJson.module || pkgJson.main);
-    return appendSuffix(id, extensions);
-  } catch {}
-  try {
-    return require.resolve(request, nodePath);
-  } catch {}
-  return null;
+  return getNativeBinding().simpleResolver(context, request, extensions);
 };
 
 export function shortenTree(
   context: string,
   tree: DependencyTree,
 ): DependencyTree {
-  const output: DependencyTree = {};
-  for (const key in tree) {
-    const shortKey = path.relative(context, key);
-    output[shortKey] = tree[key]
-      ? tree[key]!.map(
-          (item) =>
-            ({
-              ...item,
-              issuer: shortKey,
-              id: item.id === null ? null : path.relative(context, item.id),
-            }) as Dependency,
-        )
-      : null;
-  }
-  return output;
-}
-
-function getPackageNameFromRequest(request: string): string | null {
-  if (request.startsWith('.') || path.isAbsolute(request)) {
-    return null;
-  }
-  const parts = request.split('/');
-  if (request.startsWith('@')) {
-    return parts.length > 1 ? parts.slice(0, 2).join('/') : request;
-  }
-  return parts[0] || null;
-}
-
-function getPackageNameFromPath(
-  context: string,
-  id: string,
-  cache: Map<string, string | null>,
-): string | null {
-  if (allBuiltins.has(id)) {
-    return id;
-  }
-  const fullPath = path.isAbsolute(id) ? id : path.resolve(context, id);
-  let current = path.extname(fullPath) ? path.dirname(fullPath) : fullPath;
-  const cachedImmediate = cache.get(current);
-  if (cachedImmediate !== void 0) {
-    return cachedImmediate;
-  }
-  const root = path.parse(current).root;
-  const visited: string[] = [];
-
-  while (true) {
-    const cached = cache.get(current);
-    if (cached !== void 0) {
-      for (let i = 0; i < visited.length; i++) {
-        cache.set(visited[i], cached);
-      }
-      return cached;
-    }
-    visited.push(current);
-
-    const pkgPath = path.join(current, 'package.json');
-    if (fs.existsSync(pkgPath)) {
-      try {
-        const pkg = fs.readJSONSync(pkgPath);
-        const name =
-          typeof pkg.name === 'string' && pkg.name
-            ? pkg.name
-            : path.relative(context, current) || path.basename(current);
-        for (let i = 0; i < visited.length; i++) {
-          cache.set(visited[i], name);
-        }
-        return name;
-      } catch {}
-    }
-
-    if (current === root) {
-      for (let i = 0; i < visited.length; i++) {
-        cache.set(visited[i], null);
-      }
-      return null;
-    }
-    current = path.dirname(current);
-  }
+  return getNativeBinding().shortenTree(context, tree);
 }
 
 export function getPackageName(context: string, id: string): string | null {
-  return getPackageNameFromPath(context, id, new Map());
+  return getNativeBinding().getPackageName(context, id);
 }
 
 export function groupDependencyTreeByPackage(
   tree: DependencyTree,
   context: string,
 ): DependencyTree {
-  const packages: Record<string, Dependency[] | null> = {};
-  const edges: Record<string, Set<string>> = {};
-  const cache = new Map<string, string | null>();
-
-  function ensurePackage(id: string, ignored = false) {
-    if (!(id in packages)) {
-      packages[id] = ignored ? null : [];
-    } else if (packages[id] === null && !ignored) {
-      packages[id] = [];
-    }
-  }
-
-  for (const id in tree) {
-    const issuerPackage = getPackageNameFromPath(context, id, cache) || id;
-    const deps = tree[id];
-    ensurePackage(issuerPackage, deps === null);
-    if (!deps) {
-      continue;
-    }
-
-    for (const dep of deps) {
-      const dependencyPackage = dep.id
-        ? getPackageNameFromPath(context, dep.id, cache)
-        : getPackageNameFromRequest(dep.request);
-      if (!dependencyPackage || dependencyPackage === issuerPackage) {
-        continue;
-      }
-
-      ensurePackage(dependencyPackage, dep.id ? tree[dep.id] === null : false);
-      const edgeSet = (edges[issuerPackage] =
-        edges[issuerPackage] || new Set());
-      if (edgeSet.has(dependencyPackage)) {
-        continue;
-      }
-      edgeSet.add(dependencyPackage);
-      (packages[issuerPackage] as Dependency[]).push({
-        issuer: issuerPackage,
-        request: dep.request,
-        kind: dep.kind,
-        id: dependencyPackage,
-      });
-    }
-  }
-
-  for (const id in packages) {
-    packages[id]?.sort((a, b) => a.id!.localeCompare(b.id!));
-  }
-  return packages;
+  return getNativeBinding().groupDependencyTreeByPackage(tree, context);
 }
 
 export function groupEntriesByPackage(
   entries: string[],
   context: string,
 ): string[] {
-  const output: string[] = [];
-  const seen = new Set<string>();
-  const cache = new Map<string, string | null>();
-  for (const entry of entries) {
-    const id = getPackageNameFromPath(context, entry, cache) || entry;
-    if (!seen.has(id)) {
-      output.push(id);
-      seen.add(id);
-    }
-  }
-  return output;
-}
-
-function getCircularKey(circular: string[]): string {
-  if (circular.length < 2) {
-    return circular.join('\0');
-  }
-  const rotations = circular.map((_, index) =>
-    circular.slice(index).concat(circular.slice(0, index)).join('\0'),
-  );
-  return rotations.sort()[0];
+  return getNativeBinding().groupEntriesByPackage(entries, context);
 }
 
 export function uniqueCirculars(circulars: string[][]): string[][] {
-  const output: string[][] = [];
-  const seen = new Set<string>();
-  for (const circular of circulars) {
-    const key = getCircularKey(circular);
-    if (!seen.has(key)) {
-      seen.add(key);
-      output.push(circular);
-    }
-  }
-  return output;
+  return getNativeBinding().uniqueCirculars(circulars);
 }
 
 export function groupCircularsByPackage(
   circulars: string[][],
   context: string,
 ): string[][] {
-  const cache = new Map<string, string | null>();
-  return uniqueCirculars(
-    circulars.map((circular) => {
-      const packages: string[] = [];
-      for (const id of circular) {
-        const packageName = getPackageNameFromPath(context, id, cache) || id;
-        if (packages[packages.length - 1] !== packageName) {
-          packages.push(packageName);
-        }
-      }
-      return packages;
-    }),
-  );
+  return getNativeBinding().groupCircularsByPackage(circulars, context);
 }
 
 export function parseCircular(
   tree: DependencyTree,
-  skipDynamicImports: boolean = false,
+  skipDynamicImports = false,
   skipImports: readonly SkippedImport[] = [],
 ): string[][] {
-  const circulars: string[][] = [];
-  const hasSkipped = skipImports.length > 0;
-  const skippedImports = hasSkipped
-    ? createSkippedImportsRegExp(skipImports)
-    : null;
-
-  const visited = new Set<string>();
-  const inPath = new Map<string, number>();
-  const used: string[] = [];
-
-  function visit(id: string) {
-    const index = inPath.get(id);
-    if (index !== void 0) {
-      circulars.push(used.slice(index));
-      return;
-    }
-    if (visited.has(id)) {
-      return;
-    }
-    visited.add(id);
-    const deps = tree[id];
-    if (!deps) {
-      return;
-    }
-    inPath.set(id, used.length);
-    used.push(id);
-    for (let i = 0; i < deps.length; i++) {
-      const dep = deps[i];
-      if (
-        dep.id &&
-        (!skipDynamicImports || dep.kind !== DependencyKind.DynamicImport) &&
-        (!skippedImports || !skippedImports.test(`${dep.issuer}:${dep.id}`))
-      ) {
-        visit(dep.id);
-      }
-    }
-    used.pop();
-    inPath.delete(id);
-  }
-
-  for (const id in tree) {
-    if (!visited.has(id)) {
-      visit(id);
-    }
-  }
-  return circulars;
+  return getNativeBinding().parseCircular(
+    tree,
+    skipDynamicImports,
+    skipImports.map(([issuer, dep]) => [issuer, dep]),
+  );
 }
 
 export function parseDependents(
   tree: DependencyTree,
 ): Record<string, string[]> {
-  const output: Record<string, string[]> = {};
-  for (const key in tree) {
-    const deps = tree[key];
-    if (deps) {
-      deps.forEach((dep) => {
-        if (dep.id) {
-          (output[dep.id] = output[dep.id] || []).push(key);
-        }
-      });
-    }
-  }
-  for (const key in output) {
-    output[key].sort();
-  }
-  return output;
+  return getNativeBinding().parseDependents(tree);
 }
 
 export function parseWarnings(
   tree: DependencyTree,
-  dependents = parseDependents(tree),
+  dependents?: Record<string, string[]>,
   options: Partial<WarningOptions> = {},
 ): string[] {
   const fullOptions = { ...defaultWarningOptions, ...options };
-  const warnings: string[] = [];
-  const builtin = new Set<string>();
-  for (const key in tree) {
-    const deps = tree[key];
-    if (!builtin.has(key) && allBuiltins.has(key)) {
-      builtin.add(key);
-    }
-    if (!deps) {
-      if (fullOptions.ignoreSkipWarnings.some((regexp) => regexp.test(key))) {
-        continue;
-      }
-      const parents = dependents[key] || [];
-      const total = parents.length;
-      warnings.push(
-        `skip ${JSON.stringify(key)}, issuers: ${parents
-          .slice(0, 2)
-          .map((id) => JSON.stringify(id))
-          .join(', ')}${total > 2 ? ` (${total - 2} more...)` : ''}`,
-      );
-    } else {
-      for (const dep of deps) {
-        if (
-          !dep.id &&
-          !fullOptions.ignoreMissWarnings.some((regexp) =>
-            regexp.test(dep.request),
-          )
-        ) {
-          warnings.push(
-            `miss ${JSON.stringify(dep.request)} in ${JSON.stringify(
-              dep.issuer,
-            )}`,
-          );
-        }
-      }
-    }
-  }
-  if (builtin.size > 0) {
-    warnings.push(
-      'node ' + Array.from(builtin, (item) => JSON.stringify(item)).join(', '),
-    );
-  }
-  return warnings.sort();
+  return getNativeBinding().parseWarnings(
+    tree,
+    dependents,
+    fullOptions.ignoreMissWarnings.map((re) => re.source),
+    fullOptions.ignoreSkipWarnings.map((re) => re.source),
+  );
 }
 
 export function prettyTree(
   tree: DependencyTree,
   entries: string[],
   prefix = '  ',
-) {
-  const lines: string[] = [];
-  let id = 0;
-  const idMap: Record<string, number> = {};
-  const digits = Math.ceil(Math.log10(Object.keys(tree).length));
-
-  function visit(item: string, prefix: string, hasMore: boolean) {
-    const isNew = idMap[item] === void 0;
-    const iid = (idMap[item] = idMap[item] || id++);
-    let line = chalk.gray(
-      prefix + '- ' + iid.toString().padStart(digits, '0') + ') ',
-    );
-    const deps = tree[item];
-    if (allBuiltins.has(item)) {
-      lines.push(line + chalk.blue(item));
-      return;
-    } else if (!isNew) {
-      lines.push(line + chalk.gray(item));
-      return;
-    } else if (!deps) {
-      lines.push(line + chalk.yellow(item));
-      return;
-    }
-    lines.push(line + item);
-    prefix += hasMore ? '·   ' : '    ';
-    for (let i = 0; i < deps.length; i++) {
-      visit(deps[i].id || deps[i].request, prefix, i < deps.length - 1);
-    }
-  }
-
-  for (let i = 0; i < entries.length; i++) {
-    visit(entries[i], prefix, i < entries.length - 1);
-  }
-
-  return lines.join('\n');
+): string {
+  return getNativeBinding().prettyTree(tree, entries, prefix);
 }
 
-export function prettyCircular(circulars: string[][], prefix = '  ') {
-  const digits = Math.ceil(Math.log10(circulars.length));
-  return circulars
-    .map((line, index) => {
-      return (
-        chalk.gray(
-          `${prefix}${(index + 1).toString().padStart(digits, '0')}) `,
-        ) + line.map((item) => chalk.red(item)).join(chalk.gray(' -> '))
-      );
-    })
-    .join('\n');
+export function prettyCircular(circulars: string[][], prefix = '  '): string {
+  return getNativeBinding().prettyCircular(circulars, prefix);
 }
 
-export function prettyWarning(warnings: string[], prefix = '  ') {
-  const digits = Math.ceil(Math.log10(warnings.length));
-  return warnings
-    .map((line, index) => {
-      return (
-        chalk.gray(
-          `${prefix}${(index + 1).toString().padStart(digits, '0')}) `,
-        ) + chalk.yellow(line)
-      );
-    })
-    .join('\n');
+export function prettyWarning(warnings: string[], prefix = '  '): string {
+  return getNativeBinding().prettyWarning(warnings, prefix);
 }
 
-export function isEmpty(v: unknown) {
+export function isEmpty(v: unknown): boolean {
   if (v == null) {
     return true;
   }
-  for (const k in v) {
-    if (v.hasOwnProperty(k)) {
+  for (const k in v as Record<string, unknown>) {
+    if (Object.prototype.hasOwnProperty.call(v, k)) {
       return false;
     }
   }

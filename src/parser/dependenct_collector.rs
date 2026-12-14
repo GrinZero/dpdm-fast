@@ -11,7 +11,7 @@ use swc_core::ecma::ast::{
     Callee, Decl, ExportDecl, Ident, ImportSpecifier, ModuleExportName, Pat,
 };
 use swc_core::ecma::atoms::Atom;
-use swc_core::ecma::utils::swc_ecma_ast;
+use swc_core::ecma::ast as swc_ecma_ast;
 use swc_core::ecma::visit::{Visit, VisitWith};
 
 pub struct DependencyCollector<'c> {

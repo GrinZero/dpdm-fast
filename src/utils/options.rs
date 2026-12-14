@@ -18,9 +18,9 @@ pub fn normalize_ext_list(raw: &[String]) -> Vec<String> {
         .collect()
 }
 
-pub fn normalize_options(options: Option<ParseOptions>) -> ParseOptions {
+pub fn try_normalize_options(options: Option<ParseOptions>) -> Result<ParseOptions, String> {
     let current_dir = std::env::current_dir()
-        .unwrap()
+        .map_err(|e| format!("failed to determine current directory: {}", e))?
         .to_string_lossy()
         .into_owned();
 
@@ -50,6 +50,7 @@ pub fn normalize_options(options: Option<ParseOptions>) -> ParseOptions {
         transform: false,
         skip_dynamic_imports: false,
         progress: None,
+        on_progress: None,
         is_module: IsModule::Unknown,
     };
 
@@ -72,6 +73,7 @@ pub fn normalize_options(options: Option<ParseOptions>) -> ParseOptions {
         new_options.transform = opts.transform;
         new_options.skip_dynamic_imports = opts.skip_dynamic_imports;
         new_options.progress = opts.progress;
+        new_options.on_progress = opts.on_progress;
         new_options.exclude = opts.exclude;
         new_options.include = opts.include;
         new_options.symbol = opts.symbol;
@@ -119,11 +121,15 @@ pub fn normalize_options(options: Option<ParseOptions>) -> ParseOptions {
             join_paths(&[cwd_canonical.as_path(), Path::new(raw_ts)])
         };
         if !ts_path.is_file() {
-            panic!("specified tsconfig \"{}\" is not a file", raw_ts);
+            return Err(format!("specified tsconfig \"{}\" is not a file", raw_ts));
         }
         let ts_canonical = fs::canonicalize(&ts_path).unwrap_or(ts_path);
         new_options.tsconfig = Some(ts_canonical.to_string_lossy().into_owned());
     }
 
-    new_options
+    Ok(new_options)
+}
+
+pub fn normalize_options(options: Option<ParseOptions>) -> ParseOptions {
+    try_normalize_options(options).unwrap_or_else(|e| panic!("{}", e))
 }

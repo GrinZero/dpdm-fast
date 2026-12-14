@@ -1,6 +1,6 @@
 use crate::utils::json::strip_jsonc_comments;
 use crate::utils::path::join_paths;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ const CONFIG_NAMES: &[&str] = &[
     "dpdm.config.json",
 ];
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum StringOrVec {
     One(String),
@@ -43,32 +43,56 @@ impl StringOrVec {
     }
 }
 
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<StringOrVec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub extensions: Option<StringOrVec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub js: Option<StringOrVec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub include: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub exclude: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tree: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub circular: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tsconfig: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub transform: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub progress: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub detect_unused_files_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub skip_dynamic_imports: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub skip_imports: Option<StringOrVec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub group_by_package: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ignore_miss_warning: Option<StringOrVec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ignore_miss_warnings: Option<StringOrVec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ignore_skip_warning: Option<StringOrVec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ignore_skip_warnings: Option<StringOrVec>,
 }
 

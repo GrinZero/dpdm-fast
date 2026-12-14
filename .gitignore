@@ -4,6 +4,9 @@ temp/
 esm/
 cjs/
 /lib/
+/native/
+/npm/
+/dist-release/
 __lizard*
 *.log
 local.*

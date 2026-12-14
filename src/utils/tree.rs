@@ -45,30 +45,23 @@ fn create_skipped_imports_regex(skip_imports: &[SkippedImport]) -> Option<Regex>
     Regex::new(&pattern).ok()
 }
 
-/// Zero-clone, dense integer-indexed DFS circular dependency detector.
-/// Produces exact identical cycles and ordering as upstream `parseCircular`.
-pub fn parse_circular_ref(
-    tree: &DependencyTree,
+fn parse_circular_indexed(
+    keys: &[&str],
+    nodes: &[Option<&[Dependency]>],
     skip_dynamic_imports: bool,
     skip_imports: &[SkippedImport],
 ) -> Vec<Vec<String>> {
-    let n = tree.len();
+    let n = keys.len();
     if n == 0 {
         return Vec::new();
     }
 
     let skipped_regex = create_skipped_imports_regex(skip_imports);
 
-    let mut keys: Vec<&str> = tree.keys().map(|s| s.as_str()).collect();
-    keys.sort_unstable();
-
     let mut key_to_idx: FxHashMap<&str, usize> =
         FxHashMap::with_capacity_and_hasher(n, Default::default());
-    let mut nodes: Vec<Option<&[Dependency]>> = Vec::with_capacity(n);
     for (idx, &k) in keys.iter().enumerate() {
         key_to_idx.insert(k, idx);
-        let deps = tree[k].as_ref().as_deref();
-        nodes.push(deps);
     }
 
     let mut visited = vec![false; n];
@@ -152,8 +145,8 @@ pub fn parse_circular_ref(
         if !visited[start] {
             visit(
                 start,
-                &keys,
-                &nodes,
+                keys,
+                nodes,
                 &key_to_idx,
                 &mut visited,
                 &mut in_path,
@@ -167,6 +160,47 @@ pub fn parse_circular_ref(
     }
 
     circulars
+}
+
+/// Zero-clone, dense integer-indexed DFS circular dependency detector preserving caller key order.
+pub fn parse_circular_ordered(
+    entries: &[(String, Option<Vec<Dependency>>)],
+    skip_dynamic_imports: bool,
+    skip_imports: &[SkippedImport],
+) -> Vec<Vec<String>> {
+    let n = entries.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut keys: Vec<&str> = Vec::with_capacity(n);
+    let mut nodes: Vec<Option<&[Dependency]>> = Vec::with_capacity(n);
+    for (k, deps) in entries {
+        keys.push(k.as_str());
+        nodes.push(deps.as_deref());
+    }
+    parse_circular_indexed(&keys, &nodes, skip_dynamic_imports, skip_imports)
+}
+
+/// Zero-clone, dense integer-indexed DFS circular dependency detector.
+/// Produces exact identical cycles and ordering as upstream `parseCircular`.
+pub fn parse_circular_ref(
+    tree: &DependencyTree,
+    skip_dynamic_imports: bool,
+    skip_imports: &[SkippedImport],
+) -> Vec<Vec<String>> {
+    let n = tree.len();
+    if n == 0 {
+        return Vec::new();
+    }
+
+    let mut keys: Vec<&str> = tree.keys().map(|s| s.as_str()).collect();
+    keys.sort_unstable();
+
+    let mut nodes: Vec<Option<&[Dependency]>> = Vec::with_capacity(n);
+    for &k in &keys {
+        nodes.push(tree[k].as_ref().as_deref());
+    }
+    parse_circular_indexed(&keys, &nodes, skip_dynamic_imports, skip_imports)
 }
 
 pub fn parse_circular(
@@ -210,13 +244,18 @@ fn quote_json_str(s: &str) -> String {
     }
 }
 
-pub fn parse_warnings(tree: &DependencyTree, options: &WarningOptions) -> Vec<String> {
+pub fn parse_warnings_with_dependents(
+    tree: &DependencyTree,
+    dependents_override: Option<&HashMap<String, Vec<String>>>,
+    options: &WarningOptions,
+) -> Vec<String> {
     let has_any_skipped = tree.values().any(|v| v.is_none());
-    let dependents = if has_any_skipped {
+    let computed_dependents = if dependents_override.is_none() && has_any_skipped {
         Some(parse_dependents(tree))
     } else {
         None
     };
+    let dependents = dependents_override.or(computed_dependents.as_ref());
 
     let mut warnings: Vec<String> = Vec::new();
     let mut builtin: FxHashSet<&str> = FxHashSet::default();
@@ -234,7 +273,6 @@ pub fn parse_warnings(tree: &DependencyTree, options: &WarningOptions) -> Vec<St
                 continue;
             }
             let parents = dependents
-                .as_ref()
                 .and_then(|d| d.get(key))
                 .map(|v| v.as_slice())
                 .unwrap_or(&[]);
@@ -287,6 +325,10 @@ pub fn parse_warnings(tree: &DependencyTree, options: &WarningOptions) -> Vec<St
 
     warnings.sort_unstable();
     warnings
+}
+
+pub fn parse_warnings(tree: &DependencyTree, options: &WarningOptions) -> Vec<String> {
+    parse_warnings_with_dependents(tree, None, options)
 }
 
 fn get_package_name_from_request(request: &str) -> Option<String> {

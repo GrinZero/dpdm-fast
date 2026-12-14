@@ -38,21 +38,42 @@
 
 ## Install
 
-1. For command line
+`dpdm-fast` ships **zero runtime npm dependencies**, **zero `postinstall` scripts**, and per-platform native `optionalDependencies` (`dpdm-fast-<os>-<arch>`), so your package manager downloads **only** the single prebuilt binary for your machine (~1.2 MB compressed).
+
+1. **Zero-install / one-off run**
 
    ```bash
-   npm i -g dpdm-fast
-   # or via yarn
-   yarn global add dpdm-fast
+   npx dpdm-fast ./src/index.ts
+   # or pnpm / bun
+   pnpm dlx dpdm-fast ./src/index.ts
+   bunx dpdm-fast ./src/index.ts
    ```
 
-2. As a module
+2. **As a project devDependency (CLI + Native N-API)**
 
    ```bash
    npm i -D dpdm-fast
-   # or via yarn
+   # or pnpm / yarn / bun
+   pnpm add -D dpdm-fast
    yarn add -D dpdm-fast
+   bun add -d dpdm-fast
    ```
+
+3. **Standalone binary (no Node.js required, ~950 KB `.tar.xz`)**
+
+   - **macOS & Linux** (verifies SHA256 automatically):
+     ```sh
+     curl -fsSL https://raw.githubusercontent.com/GrinZero/dpdm-fast/master/scripts/install.sh | sh
+     ```
+   - **Windows (PowerShell)**:
+     ```powershell
+     irm https://raw.githubusercontent.com/GrinZero/dpdm-fast/master/scripts/install.ps1 | iex
+     ```
+   - **Cargo (`cargo-binstall`)**:
+     ```bash
+     cargo binstall dpdm
+     ```
+   - **GitHub Releases**: Prebuilt `.tar.xz` / `.zip` archives, `SHA256SUMS.txt`, SLSA Build Provenance attestations, and a Homebrew formula (`dpdm-fast.rb`) are attached to every [GitHub Release](https://github.com/GrinZero/dpdm-fast/releases).
 
 ## Usage in command line
 
@@ -233,11 +254,11 @@ Options:
 
 ### Example output
 
-![Screenshot](./assets/screenshot.png)
+![Screenshot](https://raw.githubusercontent.com/GrinZero/dpdm-fast/master/assets/screenshot.png)
 
 ## Usage as a package
 
-> Note: Native Rust/WASM programmatic bindings are still in progress. Calling the JS/TS API currently uses the bundled TypeScript implementation (synced with upstream v4.3.0).
+The programmatic JS/TS API is powered directly by the **Rust** engine via native `napi-rs` bindings (`dpdm.node`) with zero runtime npm dependencies and full multi-threaded analysis support.
 
 ```typescript jsx
 import {

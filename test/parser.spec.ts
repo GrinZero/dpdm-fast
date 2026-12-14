@@ -3,18 +3,22 @@
  * @since 2026-05-09 14:35:00
  */
 
+import fs from 'fs';
+import os from 'os';
 import path from 'path';
-import { DependencyKind } from './consts';
-import { parseDependencyTree } from './parser';
 import {
+  DependencyKind,
   groupCircularsByPackage,
   groupDependencyTreeByPackage,
   groupEntriesByPackage,
   parseCircular,
-} from './utils';
+  parseDependencyTree,
+} from '../src/index';
 
 describe('parser', () => {
   const fixture = path.join(__dirname, '../fixtures/parser/monorepo');
+  const transformFixture = path.join(__dirname, '../fixtures/transform');
+  const symbolFixture = path.join(__dirname, '../fixtures/symbol');
 
   it('should parse relative entries from a custom cwd', async () => {
     const tree = await parseDependencyTree('packages/shared/src/index.ts', {
@@ -226,5 +230,124 @@ describe('parser', () => {
     const circulars = parseCircular(packageTree);
     expect(circulars).toHaveLength(1);
     expect(circulars[0].sort()).toEqual(['@repo/cycle-a', '@repo/cycle-b']);
+  });
+
+  it('should strip type-only imports when transform is enabled while keeping runtime and side-effect imports', async () => {
+    const withoutTransform = await parseDependencyTree('index.ts', {
+      cwd: transformFixture,
+      transform: false,
+    });
+    expect(withoutTransform['index.ts']?.map((d) => d.request)).toEqual([
+      './side-effect',
+      './types',
+      './mixed',
+      './type-only-usage',
+    ]);
+
+    const withTransform = await parseDependencyTree('index.ts', {
+      cwd: transformFixture,
+      transform: true,
+    });
+    expect(withTransform['index.ts']?.map((d) => d.request)).toEqual([
+      './side-effect',
+      './mixed',
+    ]);
+    expect(withTransform['types.ts']).toBeUndefined();
+    expect(withTransform['type-only-usage.ts']).toBeUndefined();
+  });
+
+  it('should skip dynamic imports in tree when skipDynamicImports is enabled', async () => {
+    const fullTree = await parseDependencyTree('index.ts', {
+      cwd: symbolFixture,
+      skipDynamicImports: false,
+    });
+    expect(
+      fullTree['index.ts']?.some((d) => d.kind === DependencyKind.DynamicImport),
+    ).toBe(true);
+    expect(fullTree['lazy.ts']).toBeDefined();
+
+    const skippedTree = await parseDependencyTree('index.ts', {
+      cwd: symbolFixture,
+      skipDynamicImports: true,
+    });
+    expect(
+      skippedTree['index.ts']?.some(
+        (d) => d.kind === DependencyKind.DynamicImport,
+      ),
+    ).toBe(false);
+    expect(skippedTree['lazy.ts']).toBeUndefined();
+  });
+
+  it('should respect include, exclude, and js options', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dpdm-api-opts-'));
+    try {
+      fs.writeFileSync(
+        path.join(tmpDir, 'index.ts'),
+        `import './kept';\nimport './ignored';\nimport data from './data.json';\nexport { data };\n`,
+      );
+      fs.writeFileSync(path.join(tmpDir, 'kept.ts'), `export const a = 1;\n`);
+      fs.writeFileSync(
+        path.join(tmpDir, 'ignored.ts'),
+        `import './kept';\nexport const b = 2;\n`,
+      );
+      fs.writeFileSync(path.join(tmpDir, 'data.json'), `{"ok": true}\n`);
+
+      const tree = await parseDependencyTree('index.ts', {
+        cwd: tmpDir,
+        exclude: /ignored\.ts$/,
+      });
+
+      expect(tree['ignored.ts']).toBeNull();
+      expect(tree['data.json']).toEqual([]);
+      expect(tree['kept.ts']).toEqual([]);
+      expect(tree['index.ts']?.map((d) => d.id)).toEqual([
+        'kept.ts',
+        'ignored.ts',
+        'data.json',
+      ]);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('should invoke onProgress start and end callbacks for parsed files', async () => {
+    const events: Array<{ event: 'start' | 'end'; target: string }> = [];
+    const tree = await parseDependencyTree('packages/shared/src/index.ts', {
+      cwd: fixture,
+      onProgress(event, target) {
+        events.push({ event, target });
+      },
+    });
+
+    expect(Object.keys(tree).sort()).toEqual([
+      'packages/shared/src/dep.ts',
+      'packages/shared/src/index.ts',
+    ]);
+    const starts = events.filter((e) => e.event === 'start').map((e) => e.target);
+    const ends = events.filter((e) => e.event === 'end').map((e) => e.target);
+    expect(starts).toHaveLength(2);
+    expect(ends).toHaveLength(2);
+    expect(starts.sort()).toEqual(ends.sort());
+    expect(
+      starts.every((t) => t.endsWith('index.ts') || t.endsWith('dep.ts')),
+    ).toBe(true);
+  });
+
+  it('should expand glob patterns in entries', async () => {
+    const tree = await parseDependencyTree('packages/cycle-*/src/index.ts', {
+      cwd: fixture,
+    });
+
+    expect(tree['packages/cycle-a/src/index.ts']).toBeDefined();
+    expect(tree['packages/cycle-b/src/index.ts']).toBeDefined();
+  });
+
+  it('should reject when specified tsconfig does not exist', async () => {
+    await expect(
+      parseDependencyTree('packages/shared/src/index.ts', {
+        cwd: fixture,
+        tsconfig: 'non-existent-tsconfig.json',
+      }),
+    ).rejects.toThrow(/not a file/);
   });
 });

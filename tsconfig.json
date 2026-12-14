@@ -1,19 +1,19 @@
 {
   "compilerOptions": {
-    "target": "es2015",
+    "target": "es2020",
     "module": "commonjs",
-    "lib": ["esnext", "dom"],
+    "lib": ["es2020"],
     "allowJs": false,
     "jsx": "react",
     "declaration": false,
     "declarationMap": false,
-    "sourceMap": true,
+    "sourceMap": false,
     "outDir": "./esm",
     "rootDir": "./src",
-    "removeComments": false,
+    "removeComments": true,
     "noEmit": false,
-    "importHelpers": true,
-    "downlevelIteration": true,
+    "importHelpers": false,
+    "downlevelIteration": false,
     "strict": true,
     "noImplicitAny": true,
     "strictNullChecks": true,
@@ -37,7 +37,7 @@
     "stripInternal": true,
     "allowUnusedLabels": false,
     "skipLibCheck": true,
-    "types": ["vitest/globals"]
+    "types": ["node"]
   },
   "include": ["./src/**/*.d.ts", "./src/**/*.ts", "./src/**/*.tsx"]
 }

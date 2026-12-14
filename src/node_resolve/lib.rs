@@ -11,7 +11,6 @@
 
 use super::node_builtins::is_builtin;
 use dashmap::DashMap;
-use lazy_static::lazy_static;
 use serde_json::Value;
 use std::default::Default;
 use std::error::Error as StdError;
@@ -19,11 +18,10 @@ use std::fmt;
 use std::fs::File;
 use std::io::{Error as IOError, ErrorKind as IOErrorKind, Read};
 use std::path::{Component as PathComponent, Path, PathBuf};
+use std::sync::LazyLock;
 static ROOT: &str = "/";
 
-lazy_static! {
-    static ref CACHE: DashMap<String, Option<PathBuf>> = DashMap::new();
-}
+static CACHE: LazyLock<DashMap<String, Option<PathBuf>>> = LazyLock::new(DashMap::new);
 
 #[derive(Debug)]
 pub enum Error {

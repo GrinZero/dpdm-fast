@@ -3,7 +3,7 @@ use super::swc_parse::parse_file_with_swc;
 use super::types::{Dependency, DependencyTree, IsModule, ParseOptions, SymbolTree};
 use crate::node_resolve::node_builtins::is_builtin;
 use crate::utils::fs_cache::FsCache;
-use crate::utils::options::normalize_options;
+use crate::utils::options::try_normalize_options;
 use crate::utils::path::{join_paths, normalize_slashes};
 use crate::utils::resolver::{DirResolveCtx, FastResolver};
 use crate::utils::shorten::shorten_path;
@@ -364,6 +364,9 @@ impl CrawlContext {
         if let Some(ref progress) = self.options.progress {
             progress.on_start(&short_id);
         }
+        if let Some(ref cb) = self.options.on_progress {
+            cb.emit("start", &id);
+        }
 
         let t0 = if self.profile {
             Some(Instant::now())
@@ -385,6 +388,9 @@ impl CrawlContext {
             if let Some(ref progress) = self.options.progress {
                 progress.on_end();
             }
+            if let Some(ref cb) = self.options.on_progress {
+                cb.emit("end", &id);
+            }
             return;
         }
         let Ok(src) = std::str::from_utf8(&ws.read_buf) else {
@@ -392,6 +398,9 @@ impl CrawlContext {
                 .insert(short_id, Arc::new(Some(Vec::new())));
             if let Some(ref progress) = self.options.progress {
                 progress.on_end();
+            }
+            if let Some(ref cb) = self.options.on_progress {
+                cb.emit("end", &id);
             }
             return;
         };
@@ -518,6 +527,9 @@ impl CrawlContext {
         if let Some(ref progress) = self.options.progress {
             progress.on_end();
         }
+        if let Some(ref cb) = self.options.on_progress {
+            cb.emit("end", &id);
+        }
     }
 
     fn run_worker_loop(&self, ws: &mut WorkerState) {
@@ -535,15 +547,14 @@ impl CrawlContext {
     }
 }
 
-/// High-performance synchronous parallel dependency tree parser returning tree, symbol tree,
-/// already-resolved shortened entries, and the populated `FsCache` for downstream reuse.
-pub fn parse_dependency_tree_sync(
+/// Fallible parallel dependency tree parser returning `Err` instead of panicking on invalid options.
+pub fn try_parse_dependency_tree_sync(
     entries: &[String],
     base_options: &ParseOptions,
-) -> ParseResult {
+) -> Result<ParseResult, String> {
     let profile = std::env::var_os("DPDM_PROFILE").is_some();
     let t_total = Instant::now();
-    let options: ParseOptions = normalize_options(Some(base_options.clone()));
+    let options: ParseOptions = try_normalize_options(Some(base_options.clone()))?;
     let cwd_path = PathBuf::from(&options.cwd);
 
     let fs_cache = Arc::new(FsCache::new());
@@ -667,12 +678,21 @@ pub fn parse_dependency_tree_sync(
         );
     }
 
-    ParseResult {
+    Ok(ParseResult {
         tree: deps_tree,
         symbol_tree,
         entries: resolved_entries,
         fs_cache,
-    }
+    })
+}
+
+/// High-performance synchronous parallel dependency tree parser returning tree, symbol tree,
+/// already-resolved shortened entries, and the populated `FsCache` for downstream reuse.
+pub fn parse_dependency_tree_sync(
+    entries: &[String],
+    base_options: &ParseOptions,
+) -> ParseResult {
+    try_parse_dependency_tree_sync(entries, base_options).unwrap_or_else(|e| panic!("{}", e))
 }
 
 /// Backwards-compatible async entry point wrapping the parallel sync engine.
