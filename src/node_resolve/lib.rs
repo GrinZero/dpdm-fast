@@ -271,6 +271,7 @@ impl Resolver {
             Ok(normalize_path(path))
         } else {
             path.canonicalize()
+                .map(crate::utils::path::strip_windows_verbatim)
                 .map_err(Error::IOError)
                 .map_err(Into::into)
         }

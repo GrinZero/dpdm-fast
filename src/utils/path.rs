@@ -9,6 +9,28 @@ pub fn normalize_slashes(input: &str) -> String {
     }
 }
 
+/// Strip Windows extended-length verbatim path prefix (`\\?\` / `\\?\UNC\`) returned by `fs::canonicalize`.
+/// Zero-cost no-op on non-Windows platforms.
+#[inline]
+pub fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{}", unc));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+        path
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
+}
+
 /// Fast lexical join of a normalized absolute Unix/slash path `base` and a relative/absolute `rel`.
 /// Falls back to `join_paths` for Windows prefixes or unusual paths.
 pub fn fast_join_path(base: &Path, rel: &str) -> PathBuf {

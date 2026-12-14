@@ -36,7 +36,7 @@ function stripAnsi(input: string): string {
 
 describe('util', () => {
   it('should resolve correctly', async () => {
-    const tmpDir = fs.realpathSync(
+    const tmpDir = fs.realpathSync.native(
       fs.mkdtempSync(path.join(os.tmpdir(), 'dpdm-ut-resolver-')),
     );
     try {

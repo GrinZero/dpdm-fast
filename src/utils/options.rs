@@ -90,7 +90,9 @@ pub fn try_normalize_options(options: Option<ParseOptions>) -> Result<ParseOptio
     } else {
         join_paths(&[Path::new(&current_dir), Path::new(&new_options.cwd)])
     };
-    let cwd_canonical = fs::canonicalize(&cwd_abs).unwrap_or(cwd_abs);
+    let cwd_canonical = crate::utils::path::strip_windows_verbatim(
+        fs::canonicalize(&cwd_abs).unwrap_or(cwd_abs),
+    );
     new_options.cwd = cwd_canonical.to_string_lossy().into_owned();
 
     // Resolve context relative to cwd (defaults to cwd)
@@ -101,7 +103,9 @@ pub fn try_normalize_options(options: Option<ParseOptions>) -> Result<ParseOptio
     } else {
         join_paths(&[cwd_canonical.as_path(), Path::new(&new_options.context)])
     };
-    let ctx_canonical = fs::canonicalize(&ctx_abs).unwrap_or(ctx_abs);
+    let ctx_canonical = crate::utils::path::strip_windows_verbatim(
+        fs::canonicalize(&ctx_abs).unwrap_or(ctx_abs),
+    );
     new_options.context = ctx_canonical.to_string_lossy().into_owned();
 
     // Resolve tsconfig:
@@ -123,7 +127,9 @@ pub fn try_normalize_options(options: Option<ParseOptions>) -> Result<ParseOptio
         if !ts_path.is_file() {
             return Err(format!("specified tsconfig \"{}\" is not a file", raw_ts));
         }
-        let ts_canonical = fs::canonicalize(&ts_path).unwrap_or(ts_path);
+        let ts_canonical = crate::utils::path::strip_windows_verbatim(
+            fs::canonicalize(&ts_path).unwrap_or(ts_path),
+        );
         new_options.tsconfig = Some(ts_canonical.to_string_lossy().into_owned());
     }
 
