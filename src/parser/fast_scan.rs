@@ -129,6 +129,12 @@ pub fn is_ts_file_ext(path: &str) -> bool {
         || path.ends_with(".cts")
 }
 
+// Keep JSX support for JS-like inputs, but use ordinary TypeScript syntax
+// (including angle-bracket assertions) for non-TSX TypeScript files.
+pub(super) fn allows_jsx(path: &str) -> bool {
+    !is_ts_file_ext(path) || path.ends_with(".tsx")
+}
+
 /// Fast-path zero-copy SIMD scanner for JS/TS/TSX dependencies (with optional 2-tier exact `-T` type elision).
 /// Returns `ScanOutcome::FallbackToSwc` whenever any syntactic ambiguity, syntax error,
 /// shadowed imported binding, or complex TS construct is encountered so SWC guarantees 100% parity.
@@ -161,7 +167,7 @@ pub fn scan_dependencies<'a>(
         do_transform,
         skip_dynamic_imports,
         has_ignore,
-        allow_jsx: true,
+        allow_jsx: allows_jsx(file_path),
         prev_tok: TokKind::Start,
         prev_word: b"",
         saw_newline: false,
@@ -176,7 +182,7 @@ pub fn scan_dependencies<'a>(
         type_annot_depth: (0, 0, 0),
         type_annot_is_return: false,
         type_annot_angle_depth: 0,
-        ternary_depth: 0,
+        ternary_depths: Vec::new(),
         in_var_decl_lhs: false,
         expect_param_list: false,
         after_class_kw: false,
@@ -258,7 +264,7 @@ struct FastScanner<'a> {
     type_annot_depth: (usize, usize, usize),
     type_annot_is_return: bool,
     type_annot_angle_depth: usize,
-    ternary_depth: usize,
+    ternary_depths: Vec<(usize, usize, usize)>,
     in_var_decl_lhs: bool,
     expect_param_list: bool,
     after_class_kw: bool,
@@ -679,6 +685,11 @@ impl<'a> FastScanner<'a> {
                 let next = self.bytes[self.pos];
                 if next == b'(' {
                     if !self.in_type_annotation && !self.in_implements {
+                        // `typeof import(...)` can be a type query or a value
+                        // expression. Let SWC distinguish them under -T.
+                        if self.do_transform && self.prev_word == b"typeof" {
+                            return Err(());
+                        }
                         let ignored = had_pending_ignore || had_stmt_ignore;
                         self.try_parse_call_dep(DependencyKind::DynamicImport, ignored)?;
                         return Ok(());
@@ -1577,12 +1588,14 @@ impl<'a> FastScanner<'a> {
                 }
             }
             b'<' => {
-                if self.allow_jsx
-                    && !self.in_type_annotation
-                    && self.regex_allowed
-                    && self.try_scan_jsx_open_tag()?
-                {
-                    return Ok(());
+                if !self.in_type_annotation && self.regex_allowed {
+                    if !self.allow_jsx {
+                        // Let SWC distinguish a type assertion from generic syntax.
+                        return Err(());
+                    }
+                    if self.try_scan_jsx_open_tag()? {
+                        return Ok(());
+                    }
                 }
                 if self.in_type_annotation {
                     self.type_annot_angle_depth += 1;
@@ -1638,7 +1651,9 @@ impl<'a> FastScanner<'a> {
                 } else if self.after_class_kw {
                     self.after_class_kw = false;
                     ScopeKind::ClassBody
-                } else if matches!(
+                } else if (self.scopes.last() == Some(&ScopeKind::JsxExpr)
+                    && self.prev_tok == TokKind::LBrace)
+                    || matches!(
                     self.prev_tok,
                     TokKind::Assign
                         | TokKind::LParen
@@ -1741,7 +1756,7 @@ impl<'a> FastScanner<'a> {
                     self.pos += 1;
                     let nb = self.peek_non_ws_byte();
                     if nb != Some(b':') && nb != Some(b',') && nb != Some(b')') {
-                        self.ternary_depth += 1;
+                        self.ternary_depths.push(self.current_depth());
                     }
                     self.prev_tok = TokKind::Question;
                     self.regex_allowed = true;
@@ -1752,8 +1767,10 @@ impl<'a> FastScanner<'a> {
             }
             b':' => {
                 self.pos += 1;
-                if self.ternary_depth > 0 {
-                    self.ternary_depth -= 1;
+                // Colons inside a branch's object/JSX expression must not
+                // consume the enclosing conditional's question mark.
+                if self.ternary_depths.last() == Some(&self.current_depth()) {
+                    self.ternary_depths.pop();
                 } else if self.do_transform && !self.in_type_annotation {
                     let is_obj_brace = self.scopes.last() == Some(&ScopeKind::Object);
                     let is_class_field = self.scopes.last() == Some(&ScopeKind::ClassBody);
@@ -1794,7 +1811,10 @@ impl<'a> FastScanner<'a> {
                 self.pending_ignore = false;
                 self.stmt_has_ignore = false;
                 self.in_var_decl_lhs = false;
-                self.ternary_depth = 0;
+                let depth = self.current_depth();
+                while self.ternary_depths.last() == Some(&depth) {
+                    self.ternary_depths.pop();
+                }
             }
             b',' => {
                 self.pos += 1;
@@ -2199,6 +2219,54 @@ export function Page(props: OnlyPropType) {
         };
         let reqs: Vec<&str> = deps.iter().map(|d| d.request.as_ref()).collect();
         assert_eq!(reqs, vec!["./comp"]);
+    }
+
+    #[test]
+    fn transform_keeps_value_import_in_jsx_attribute_object() {
+        let code = r#"
+import { cssVar } from './styles';
+export const Example = () => (
+    <div style={{ background: cssVar.colorBgLayout }} />
+);
+"#;
+        let ScanOutcome::Deps(deps) = scan_dependencies(code, "example.tsx", true, false) else {
+            panic!("should not fallback");
+        };
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].request, "./styles");
+    }
+
+    #[test]
+    fn transform_keeps_value_import_in_conditional_with_object_branch() {
+        let code = r#"
+import { rulesToFieldProps, type Rule } from './rules';
+export const Example = (ignore: boolean) => (
+    <div>{(() => {
+        const { required } = ignore
+            ? { required: undefined }
+            : rulesToFieldProps();
+        return required;
+    })()}</div>
+);
+"#;
+        let ScanOutcome::Deps(deps) = scan_dependencies(code, "example.tsx", true, false) else {
+            panic!("should not fallback");
+        };
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].request, "./rules");
+    }
+
+    #[test]
+    fn transform_defers_ambiguous_typeof_import_to_swc() {
+        for code in [
+            "type T = typeof import('./types');",
+            "export const result = typeof import('./runtime');",
+        ] {
+            assert!(matches!(
+                scan_dependencies(code, "example.ts", true, false),
+                ScanOutcome::FallbackToSwc
+            ));
+        }
     }
 
     #[test]

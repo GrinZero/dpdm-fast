@@ -236,3 +236,60 @@ fn transform_strips_type_only_imports_but_keeps_side_effect_and_runtime_imports(
         requests
     );
 }
+
+#[test]
+fn typescript_angle_assertions_and_tsx_keep_runtime_imports() {
+    for (entry, transform) in [
+        ("fixtures/ts-syntax/assertion.ts", false),
+        ("fixtures/ts-syntax/assertion.ts", true),
+        ("fixtures/ts-syntax/view.tsx", true),
+    ] {
+        let path = temp_json_path("ts_syntax");
+        let mut args = vec![entry, "-o", path.to_str().unwrap(), "--no-progress"];
+        if transform {
+            args.push("-T");
+        }
+        let output = run_dpdm(&args, &repo_root());
+        assert!(output.status.success(), "{:?}", output);
+        let json: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let _ = fs::remove_file(&path);
+        assert!(
+            json["tree"][entry].as_array().unwrap().iter().any(|dep| {
+                dep["id"] == "fixtures/ts-syntax/value.ts" && dep["kind"] == "StaticImport"
+            }),
+            "{entry} (transform={transform}): {json}"
+        );
+    }
+}
+
+#[test]
+fn swc_parse_failure_is_reported_as_skipped_not_empty() {
+    let entry = "fixtures/ts-syntax/invalid.ts";
+    let path = temp_json_path("parse_failure");
+    let output = run_dpdm(
+        &[entry, "-S", "--no-tree", "--no-progress", "-o", path.to_str().unwrap()],
+        &repo_root(),
+    );
+    assert!(output.status.success(), "{:?}", output);
+    let json: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let _ = fs::remove_file(&path);
+    assert_eq!(json["tree"].as_object().unwrap().get(entry), Some(&Value::Null));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("skip"), "{:?}", output);
+}
+
+#[test]
+fn transform_distinguishes_type_queries_from_runtime_imports() {
+    let entry = "fixtures/ts-syntax/typeof-import.ts";
+    let path = temp_json_path("typeof_import");
+    let output = run_dpdm(
+        &[entry, "-T", "--no-progress", "-o", path.to_str().unwrap()],
+        &repo_root(),
+    );
+    assert!(output.status.success(), "{:?}", output);
+    let json: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let _ = fs::remove_file(&path);
+    let edges = json["tree"][entry].as_array().unwrap();
+    assert_eq!(edges.len(), 1, "{json}");
+    assert_eq!(edges[0]["id"], "fixtures/ts-syntax/runtime.ts");
+    assert_eq!(edges[0]["kind"], "DynamicImport");
+}

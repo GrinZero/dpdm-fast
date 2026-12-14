@@ -461,6 +461,7 @@ impl CrawlContext {
             false
         };
 
+        let mut parse_failed = false;
         if !used_fast {
             let swc_res = parse_file_with_swc(
                 src,
@@ -498,11 +499,13 @@ impl CrawlContext {
                     }
                 }
                 collected_deps = swc_deps;
+            } else {
+                parse_failed = true;
             }
         }
 
         self.short_tree
-            .insert(short_id, Arc::new(Some(collected_deps)));
+            .insert(short_id, Arc::new((!parse_failed).then_some(collected_deps)));
 
         if !new_tasks.is_empty() {
             self.work.add_in_flight(new_tasks.len());
