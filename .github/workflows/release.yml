@@ -25,6 +25,8 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
+      npm_tag: ${{ steps.meta.outputs.npm_tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -41,8 +43,18 @@ jobs:
               exit 1
             fi
           fi
+          if [[ "$PKG_VER" == *-* ]]; then
+            PRERELEASE_ID="${PKG_VER#*-}"
+            NPM_TAG="${PRERELEASE_ID%%.*}"
+            IS_PRERELEASE="true"
+          else
+            NPM_TAG="latest"
+            IS_PRERELEASE="false"
+          fi
           echo "version=$PKG_VER" >> "$GITHUB_OUTPUT"
           echo "tag=v$PKG_VER" >> "$GITHUB_OUTPUT"
+          echo "npm_tag=$NPM_TAG" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build (${{ matrix.triple }})
@@ -55,38 +67,46 @@ jobs:
             os: macos-14
             use_zigbuild: false
             archive_ext: tar.xz
+            publish_npm: true
           - triple: x86_64-apple-darwin
             os: macos-14
             use_zigbuild: false
             archive_ext: tar.xz
+            publish_npm: true
           - triple: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             use_zigbuild: true
             zig_target: x86_64-unknown-linux-gnu.2.28
             archive_ext: tar.xz
+            publish_npm: true
           - triple: x86_64-unknown-linux-musl
             os: ubuntu-latest
             use_zigbuild: true
             zig_target: x86_64-unknown-linux-musl
             archive_ext: tar.xz
+            publish_npm: true
           - triple: aarch64-unknown-linux-gnu
             os: ubuntu-latest
             use_zigbuild: true
             zig_target: aarch64-unknown-linux-gnu.2.28
             archive_ext: tar.xz
+            publish_npm: true
           - triple: aarch64-unknown-linux-musl
             os: ubuntu-latest
             use_zigbuild: true
             zig_target: aarch64-unknown-linux-musl
             archive_ext: tar.xz
+            publish_npm: true
           - triple: x86_64-pc-windows-msvc
             os: windows-latest
             use_zigbuild: false
             archive_ext: zip
+            publish_npm: false
           - triple: aarch64-pc-windows-msvc
             os: windows-latest
             use_zigbuild: false
             archive_ext: zip
+            publish_npm: false
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -142,7 +162,7 @@ jobs:
           Get-Item "target/${{ matrix.triple }}/release/dpdm.exe", "dist-release/dpdm-${{ matrix.triple }}.zip" | Format-Table Name, Length
 
       - name: Build N-API addon (Unix / macOS)
-        if: runner.os != 'Windows'
+        if: runner.os != 'Windows' && matrix.publish_npm
         shell: bash
         run: |
           set -euo pipefail
@@ -160,13 +180,14 @@ jobs:
           ls -lh "native/${{ matrix.triple }}/dpdm.node"
 
       - name: Build N-API addon (Windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.publish_npm
         shell: pwsh
         run: |
           node scripts/build-native.js --release --target "${{ matrix.triple }}"
           Get-Item "native/${{ matrix.triple }}/dpdm.node" | Format-Table Name, Length
 
       - name: Upload N-API addon artifact
+        if: matrix.publish_npm
         uses: actions/upload-artifact@v4
         with:
           name: addon-${{ matrix.triple }}
@@ -232,7 +253,7 @@ jobs:
       - name: Install JS deps & build main package
         run: pnpm install --frozen-lockfile && pnpm run build
 
-      - name: Stage all 8 platform packages
+      - name: Stage all enabled platform packages
         run: node scripts/stage-platform-packages.js --strict
 
       - name: Smoke test current-platform addon & CLI
@@ -244,13 +265,14 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${{ needs.verify.outputs.version }}"
+          NPM_TAG="${{ needs.verify.outputs.npm_tag }}"
           for pkg_dir in npm/dpdm-fast-*; do
             pkg_name=$(basename "$pkg_dir")
             if npm view "${pkg_name}@${VERSION}" version >/dev/null 2>&1; then
               echo "Skipping ${pkg_name}@${VERSION} (already published)"
             else
-              echo "Publishing ${pkg_name}@${VERSION} via OIDC..."
-              (cd "$pkg_dir" && npm publish --provenance --access public)
+              echo "Publishing ${pkg_name}@${VERSION} (--tag ${NPM_TAG}) via OIDC..."
+              (cd "$pkg_dir" && npm publish --provenance --access public --tag "${NPM_TAG}")
             fi
           done
 
@@ -258,11 +280,12 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${{ needs.verify.outputs.version }}"
+          NPM_TAG="${{ needs.verify.outputs.npm_tag }}"
           if npm view "dpdm-fast@${VERSION}" version >/dev/null 2>&1; then
             echo "Skipping dpdm-fast@${VERSION} (already published)"
           else
-            echo "Publishing dpdm-fast@${VERSION} via OIDC..."
-            npm publish --provenance --access public
+            echo "Publishing dpdm-fast@${VERSION} (--tag ${NPM_TAG}) via OIDC..."
+            npm publish --provenance --access public --tag "${NPM_TAG}"
           fi
 
   github-release:
@@ -308,6 +331,7 @@ jobs:
         with:
           tag_name: ${{ needs.verify.outputs.tag }}
           name: dpdm-fast ${{ needs.verify.outputs.tag }}
+          prerelease: ${{ needs.verify.outputs.is_prerelease == 'true' }}
           generate_release_notes: true
           files: |
             release-assets/dpdm-*.tar.xz

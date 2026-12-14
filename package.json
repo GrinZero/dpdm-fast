@@ -1,6 +1,6 @@
 {
   "name": "dpdm-fast",
-  "version": "1.0.14",
+  "version": "2.0.0-beta.0",
   "private": false,
   "description": "Analyze circular dependencies in your JavaScript/TypeScript projects with Rust.",
   "publishConfig": {
@@ -83,14 +83,12 @@
   },
   "dependencies": {},
   "optionalDependencies": {
-    "dpdm-fast-darwin-arm64": "1.0.14",
-    "dpdm-fast-darwin-x64": "1.0.14",
-    "dpdm-fast-linux-x64-gnu": "1.0.14",
-    "dpdm-fast-linux-x64-musl": "1.0.14",
-    "dpdm-fast-linux-arm64-gnu": "1.0.14",
-    "dpdm-fast-linux-arm64-musl": "1.0.14",
-    "dpdm-fast-win32-x64-msvc": "1.0.14",
-    "dpdm-fast-win32-arm64-msvc": "1.0.14"
+    "dpdm-fast-darwin-arm64": "2.0.0-beta.0",
+    "dpdm-fast-darwin-x64": "2.0.0-beta.0",
+    "dpdm-fast-linux-x64-gnu": "2.0.0-beta.0",
+    "dpdm-fast-linux-x64-musl": "2.0.0-beta.0",
+    "dpdm-fast-linux-arm64-gnu": "2.0.0-beta.0",
+    "dpdm-fast-linux-arm64-musl": "2.0.0-beta.0"
   },
   "lint-staged": {
     "**/*": "prettier --write --ignore-unknown"

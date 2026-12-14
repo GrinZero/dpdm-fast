@@ -2,8 +2,9 @@
 
 /**
  * Single source of truth for all prebuilt distribution targets.
+ * Set `npm: false` for targets that only publish standalone GitHub Release archives for now.
  */
-const PLATFORMS = [
+const ALL_PLATFORMS = [
   {
     pkg: 'dpdm-fast-darwin-arm64',
     triple: 'aarch64-apple-darwin',
@@ -11,6 +12,7 @@ const PLATFORMS = [
     cpu: ['arm64'],
     binExt: '',
     archiveExt: 'tar.xz',
+    npm: true,
   },
   {
     pkg: 'dpdm-fast-darwin-x64',
@@ -19,6 +21,7 @@ const PLATFORMS = [
     cpu: ['x64'],
     binExt: '',
     archiveExt: 'tar.xz',
+    npm: true,
   },
   {
     pkg: 'dpdm-fast-linux-x64-gnu',
@@ -28,6 +31,7 @@ const PLATFORMS = [
     libc: ['glibc'],
     binExt: '',
     archiveExt: 'tar.xz',
+    npm: true,
   },
   {
     pkg: 'dpdm-fast-linux-x64-musl',
@@ -37,6 +41,7 @@ const PLATFORMS = [
     libc: ['musl'],
     binExt: '',
     archiveExt: 'tar.xz',
+    npm: true,
   },
   {
     pkg: 'dpdm-fast-linux-arm64-gnu',
@@ -46,6 +51,7 @@ const PLATFORMS = [
     libc: ['glibc'],
     binExt: '',
     archiveExt: 'tar.xz',
+    npm: true,
   },
   {
     pkg: 'dpdm-fast-linux-arm64-musl',
@@ -55,6 +61,7 @@ const PLATFORMS = [
     libc: ['musl'],
     binExt: '',
     archiveExt: 'tar.xz',
+    npm: true,
   },
   {
     pkg: 'dpdm-fast-win32-x64-msvc',
@@ -63,6 +70,7 @@ const PLATFORMS = [
     cpu: ['x64'],
     binExt: '.exe',
     archiveExt: 'zip',
+    npm: false,
   },
   {
     pkg: 'dpdm-fast-win32-arm64-msvc',
@@ -71,7 +79,10 @@ const PLATFORMS = [
     cpu: ['arm64'],
     binExt: '.exe',
     archiveExt: 'zip',
+    npm: false,
   },
 ];
 
-module.exports = { PLATFORMS };
+const PLATFORMS = ALL_PLATFORMS.filter((p) => p.npm);
+
+module.exports = { PLATFORMS, ALL_PLATFORMS };
