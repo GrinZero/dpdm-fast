@@ -83,7 +83,50 @@ impl FastMatcher {
     }
 }
 
+// Expand comma-separated brace alternatives, e.g. "src/**/*.{ts,tsx}".
+// With no brace expression the existing file/glob handling is unchanged.
+fn brace_alternatives(pattern: &str) -> Option<impl Iterator<Item = String> + '_> {
+    let (prefix, rest) = pattern.split_once('{')?;
+    let (choices, suffix) = rest.split_once('}')?;
+    if !choices.contains(',') || choices.contains('{') || prefix.rfind('[') > prefix.rfind(']') {
+        return None;
+    }
+    Some(choices.split(',').map(move |choice| format!("{prefix}{choice}{suffix}")))
+}
+
 pub fn glob_files(pattern: &str, cwd: &Path) -> Vec<PathBuf> {
+    if let Some(alternatives) = brace_alternatives(pattern) {
+        let mut pending: Vec<_> = alternatives.take(1025).collect();
+        let mut expanded = Vec::new();
+        while let Some(next) = pending.pop() {
+            if let Some(more) = brace_alternatives(&next).map(|it| it.take(1025).collect::<Vec<_>>()) {
+                pending.extend(more);
+            } else {
+                expanded.push(next);
+            }
+            if pending.len() + expanded.len() > 1024 {
+                // Avoid exponential expansion of many successive groups.
+                return Vec::new();
+            }
+        }
+        let mut paths: Vec<_> = expanded.into_iter()
+            .flat_map(|p| glob_files_single(&p, cwd))
+            .filter(|p| p.exists())
+            .collect();
+        paths.sort();
+        paths.dedup();
+        if !paths.is_empty() {
+            return paths;
+        }
+        return glob_files_single(pattern, cwd)
+            .into_iter()
+            .filter(|p| p.exists())
+            .collect();
+    }
+    glob_files_single(pattern, cwd)
+}
+
+fn glob_files_single(pattern: &str, cwd: &Path) -> Vec<PathBuf> {
     let normalized = normalize_slashes(pattern);
     let has_glob_meta =
         normalized.contains('*') || normalized.contains('?') || normalized.contains('[');

@@ -77,6 +77,13 @@
 
 ## Usage in command line
 
+The CLI also accepts dpdm-style explicit boolean values and comma-separated
+brace globs, for example:
+
+```sh
+dpdm 'src/**/*.{ts,tsx}' --warning false --tree false --exit-code circular:1 -T true
+```
+
 1. Simple usage
 
    ```bash
@@ -228,6 +235,8 @@ Options:
           The tsconfig path, which is used for resolve path alias
   -T, --transform
           Transform typescript modules to javascript before analyze
+      --no-transform
+          Do not transform TypeScript before analysis
       --exit-code <EXIT_CODE>
           Exit with specified code (CASE:CODE, e.g. circular:1)
       --progress
