@@ -64,12 +64,12 @@ jobs:
       matrix:
         include:
           - triple: aarch64-apple-darwin
-            os: macos-latest
+            os: macos-15-intel
             use_zigbuild: false
             archive_ext: tar.xz
             publish_npm: true
           - triple: x86_64-apple-darwin
-            os: macos-latest
+            os: macos-15-intel
             use_zigbuild: false
             archive_ext: tar.xz
             publish_npm: true
