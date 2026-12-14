@@ -1,5 +1,5 @@
 use super::dependenct_collector::DependencyCollector;
-use super::fast_scan::is_ts_file_ext;
+use super::fast_scan::{allows_jsx, is_ts_file_ext};
 use super::strip_type_only_imports::StripTypeOnlyImports;
 use super::types::{Dependency, IsModule, SymbolNode};
 use memchr::memmem;
@@ -36,7 +36,7 @@ pub fn parse_file_with_swc(
     let input = StringInput::new(src, BytePos(0), BytePos(src.len() as u32));
     let lexer = Lexer::new(
         Syntax::Typescript(TsSyntax {
-            tsx: true,
+            tsx: allows_jsx(id),
             decorators: true,
             ..Default::default()
         }),
