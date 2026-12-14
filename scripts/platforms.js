@@ -64,22 +64,22 @@ const ALL_PLATFORMS = [
     npm: true,
   },
   {
-    pkg: 'dpdm-fast-win32-x64-msvc',
+    pkg: '@sourcebug/dpdm-fast-win32-x64-msvc',
     triple: 'x86_64-pc-windows-msvc',
     os: ['win32'],
     cpu: ['x64'],
     binExt: '.exe',
     archiveExt: 'zip',
-    npm: false,
+    npm: true,
   },
   {
-    pkg: 'dpdm-fast-win32-arm64-msvc',
+    pkg: '@sourcebug/dpdm-fast-win32-arm64-msvc',
     triple: 'aarch64-pc-windows-msvc',
     os: ['win32'],
     cpu: ['arm64'],
     binExt: '.exe',
     archiveExt: 'zip',
-    npm: false,
+    npm: true,
   },
 ];
 

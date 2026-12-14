@@ -156,11 +156,13 @@ function getPlatformCandidates(): PlatformCandidate[] {
           ];
     case 'win32-x64':
       return [
-        { pkg: 'dpdm-fast-win32-x64-msvc', triple: 'x86_64-pc-windows-msvc' },
-        { pkg: 'dpdm-fast-win32-x64-msvc', triple: 'x86_64-pc-windows-gnu' },
+        { pkg: '@sourcebug/dpdm-fast-win32-x64-msvc', triple: 'x86_64-pc-windows-msvc' },
+        { pkg: '@sourcebug/dpdm-fast-win32-x64-msvc', triple: 'x86_64-pc-windows-gnu' },
       ];
     case 'win32-arm64':
-      return [{ pkg: 'dpdm-fast-win32-arm64-msvc', triple: 'aarch64-pc-windows-msvc' }];
+      return [
+        { pkg: '@sourcebug/dpdm-fast-win32-arm64-msvc', triple: 'aarch64-pc-windows-msvc' },
+      ];
     default:
       return [{ pkg: `dpdm-fast-${key}`, triple: key }];
   }

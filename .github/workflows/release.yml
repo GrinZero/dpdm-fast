@@ -101,12 +101,12 @@ jobs:
             os: windows-latest
             use_zigbuild: false
             archive_ext: zip
-            publish_npm: false
+            publish_npm: true
           - triple: aarch64-pc-windows-msvc
             os: windows-latest
             use_zigbuild: false
             archive_ext: zip
-            publish_npm: false
+            publish_npm: true
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -266,8 +266,9 @@ jobs:
           set -euo pipefail
           VERSION="${{ needs.verify.outputs.version }}"
           NPM_TAG="${{ needs.verify.outputs.npm_tag }}"
-          for pkg_dir in npm/dpdm-fast-*; do
-            pkg_name=$(basename "$pkg_dir")
+          find npm -name package.json | sort | while read -r manifest; do
+            pkg_dir=$(dirname "$manifest")
+            pkg_name=$(node -p "require('./${manifest}').name")
             if npm view "${pkg_name}@${VERSION}" version >/dev/null 2>&1; then
               echo "Skipping ${pkg_name}@${VERSION} (already published)"
             else

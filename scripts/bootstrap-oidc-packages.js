@@ -15,7 +15,7 @@ const { spawnSync } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { PLATFORMS } = require('./platforms');
+const { ALL_PLATFORMS } = require('./platforms');
 
 const repoRoot = path.resolve(__dirname, '..');
 const rootPkg = JSON.parse(
@@ -43,7 +43,7 @@ if (doPublish) {
 const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'dpdm-oidc-bootstrap-'));
 
 try {
-  for (const target of PLATFORMS) {
+  for (const target of ALL_PLATFORMS) {
     if (existsOnNpm(target.pkg)) {
       console.log(`[exists]  ${target.pkg}`);
       continue;
@@ -97,6 +97,6 @@ console.log('  Repository          : dpdm-fast');
 console.log('  Workflow filename   : release.yml');
 console.log('  Environment         : (leave empty)\n');
 
-for (const name of [rootPkg.name, ...PLATFORMS.map((p) => p.pkg)]) {
+for (const name of [rootPkg.name, ...ALL_PLATFORMS.map((p) => p.pkg)]) {
   console.log(`  https://www.npmjs.com/package/${name}/access`);
 }
