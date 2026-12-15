@@ -278,6 +278,35 @@ fn swc_parse_failure_is_reported_as_skipped_not_empty() {
 }
 
 #[test]
+fn transform_keeps_tsx_component_edge_inside_switch_case_in_callback() {
+    let entry = "fixtures/ts-syntax/switch-case-tsx/entry.tsx";
+    let path = temp_json_path("switch_case_tsx");
+    let output = run_dpdm(
+        &[
+            entry,
+            "-T",
+            "--no-tree",
+            "--no-warning",
+            "--no-progress",
+            "-o",
+            path.to_str().unwrap(),
+        ],
+        &repo_root(),
+    );
+    assert!(output.status.success(), "{:?}", output);
+    let json: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let _ = fs::remove_file(&path);
+    let edges = json["tree"][entry].as_array().unwrap();
+    assert_eq!(edges.len(), 1, "{json}");
+    assert_eq!(
+        edges[0]["id"],
+        "fixtures/ts-syntax/switch-case-tsx/state.tsx"
+    );
+    assert_eq!(edges[0]["kind"], "StaticImport");
+    assert_eq!(edges[0]["request"], "./state");
+}
+
+#[test]
 fn transform_distinguishes_type_queries_from_runtime_imports() {
     let entry = "fixtures/ts-syntax/typeof-import.ts";
     let path = temp_json_path("typeof_import");

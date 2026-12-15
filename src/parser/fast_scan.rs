@@ -256,7 +256,7 @@ struct FastScanner<'a> {
     stmt_has_ignore: bool,
     at_stmt_start: bool,
 
-    paren_stack: Vec<ParenKind>,
+    paren_stack: Vec<(ParenKind, usize)>,
     scopes: Vec<ScopeKind>,
     bracket_depth: usize,
 
@@ -875,7 +875,7 @@ impl<'a> FastScanner<'a> {
         // Parenthesized arrow param `(Foo) => ...` or `(Foo: T) => ...`
         if !self.paren_stack.is_empty() {
             if next_byte == Some(b':')
-                || (self.paren_stack.last() == Some(&ParenKind::Params)
+                || (self.paren_stack.last().map(|(kind, _)| *kind) == Some(ParenKind::Params)
                     && matches!(self.prev_tok, TokKind::LParen | TokKind::Comma))
             {
                 if let Some(st) = self.bindings.get_mut(word) {
@@ -959,7 +959,8 @@ impl<'a> FastScanner<'a> {
                         self.pos += 1;
                         self.finish_expr_tok(TokKind::RParen);
                     } else {
-                        self.paren_stack.push(ParenKind::Normal);
+                        self.paren_stack
+                            .push((ParenKind::Normal, self.scopes.len()));
                         self.pos += 1;
                         self.prev_tok = TokKind::Comma;
                         self.prev_word = b"";
@@ -1627,7 +1628,7 @@ impl<'a> FastScanner<'a> {
                 } else {
                     ParenKind::Normal
                 };
-                self.paren_stack.push(kind);
+                self.paren_stack.push((kind, self.scopes.len()));
                 self.pos += 1;
                 self.prev_tok = TokKind::LParen;
                 self.prev_word = b"";
@@ -1636,7 +1637,7 @@ impl<'a> FastScanner<'a> {
                 self.pending_ignore = false;
             }
             b')' => {
-                let popped = self.paren_stack.pop().ok_or(())?;
+                let (popped, _) = self.paren_stack.pop().ok_or(())?;
                 self.pos += 1;
                 self.prev_tok = TokKind::RParen;
                 self.prev_word = b"";
@@ -1779,7 +1780,8 @@ impl<'a> FastScanner<'a> {
                         || is_class_field
                         || matches!(
                             self.paren_stack.last(),
-                            Some(ParenKind::Params) | Some(ParenKind::Normal)
+                            Some(&(ParenKind::Params | ParenKind::Normal, scope_depth))
+                                if scope_depth == self.scopes.len()
                         ))
                         && !is_obj_brace
                         && matches!(
@@ -2254,6 +2256,32 @@ export const Example = (ignore: boolean) => (
         };
         assert_eq!(deps.len(), 1);
         assert_eq!(deps[0].request, "./rules");
+    }
+
+    #[test]
+    fn transform_keeps_jsx_component_used_in_switch_case_inside_callback() {
+        let code = r#"
+import State from './state';
+
+const Kind = { Auth: 'auth' };
+const wrap = (fn: (s: string) => unknown) => fn;
+
+export const guide = wrap((kind) => {
+  switch (kind) {
+    case Kind.Auth: {
+      return <State />;
+    }
+    default:
+      return null;
+  }
+});
+"#;
+        let ScanOutcome::Deps(deps) = scan_dependencies(code, "entry.tsx", true, false) else {
+            panic!("should not fallback");
+        };
+        let reqs: Vec<(&str, &DependencyKind)> =
+            deps.iter().map(|d| (d.request.as_ref(), &d.kind)).collect();
+        assert_eq!(reqs, vec![("./state", &DependencyKind::StaticImport)]);
     }
 
     #[test]
