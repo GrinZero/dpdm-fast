@@ -172,6 +172,8 @@ jobs:
           if [[ "${{ matrix.use_zigbuild }}" == "true" ]]; then
             if [[ "${{ matrix.triple }}" == *"linux-musl"* ]]; then
               RUSTFLAGS="-C target-feature=-crt-static" cargo zigbuild --release --locked --lib --features napi --target "${{ matrix.zig_target }}"
+            elif [[ "${{ matrix.triple }}" == *"apple-darwin"* ]]; then
+              RUSTFLAGS="-C link-arg=-s -C link-arg=-Wl,-dead_strip" cargo zigbuild --release --locked --lib --features napi --target "${{ matrix.zig_target }}"
             else
               cargo zigbuild --release --locked --lib --features napi --target "${{ matrix.zig_target }}"
             fi
