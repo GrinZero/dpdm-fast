@@ -56,61 +56,6 @@ jobs:
           echo "npm_tag=$NPM_TAG" >> "$GITHUB_OUTPUT"
           echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
 
-  build-macos:
-    name: Build (macOS arm64 + x64)
-    needs: verify
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release-macos-universal
-
-      - name: Build macOS standalone binaries & N-API addons
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p dist-release
-          for triple in aarch64-apple-darwin x86_64-apple-darwin; do
-            echo "=== Building ${triple} ==="
-            cargo build --release --locked --bin dpdm --target "${triple}"
-            BIN="target/${triple}/release/dpdm"
-            strip "$BIN" || true
-            tar -C "$(dirname "$BIN")" -cf - dpdm | xz -9e -c > "dist-release/dpdm-${triple}.tar.xz"
-            node scripts/build-native.js --release --target "${triple}"
-            ls -lh "$BIN" "dist-release/dpdm-${triple}.tar.xz" "native/${triple}/dpdm.node"
-          done
-
-      - name: Upload macOS arm64 N-API addon
-        uses: actions/upload-artifact@v4
-        with:
-          name: addon-aarch64-apple-darwin
-          path: native/aarch64-apple-darwin/dpdm.node
-          if-no-files-found: error
-
-      - name: Upload macOS x64 N-API addon
-        uses: actions/upload-artifact@v4
-        with:
-          name: addon-x86_64-apple-darwin
-          path: native/x86_64-apple-darwin/dpdm.node
-          if-no-files-found: error
-
-      - name: Upload macOS standalone release archives
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-macos
-          path: dist-release/dpdm-*-apple-darwin.tar.xz
-          if-no-files-found: error
-
   build:
     name: Build (${{ matrix.triple }})
     needs: verify
@@ -118,6 +63,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - triple: aarch64-apple-darwin
+            os: ubuntu-latest
+            use_zigbuild: true
+            zig_target: aarch64-apple-darwin
+            archive_ext: tar.xz
+            publish_npm: true
+          - triple: x86_64-apple-darwin
+            os: ubuntu-latest
+            use_zigbuild: true
+            zig_target: x86_64-apple-darwin
+            archive_ext: tar.xz
+            publish_npm: true
           - triple: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             use_zigbuild: true
@@ -169,7 +126,7 @@ jobs:
         with:
           key: release-${{ matrix.triple }}
 
-      - name: Install Zig & cargo-zigbuild (Linux cross-targets with glibc 2.28 floor)
+      - name: Install Zig & cargo-zigbuild (Linux & macOS cross-targets)
         if: matrix.use_zigbuild
         uses: mlugg/setup-zig@v2
         with:
@@ -218,7 +175,11 @@ jobs:
             else
               cargo zigbuild --release --locked --lib --features napi --target "${{ matrix.zig_target }}"
             fi
-            cp "target/${{ matrix.triple }}/release/libdpdm.so" "native/${{ matrix.triple }}/dpdm.node"
+            if [[ "${{ matrix.triple }}" == *"apple-darwin"* ]]; then
+              cp "target/${{ matrix.triple }}/release/libdpdm.dylib" "native/${{ matrix.triple }}/dpdm.node"
+            else
+              cp "target/${{ matrix.triple }}/release/libdpdm.so" "native/${{ matrix.triple }}/dpdm.node"
+            fi
           else
             node scripts/build-native.js --release --target "${{ matrix.triple }}"
           fi
@@ -248,7 +209,7 @@ jobs:
 
   publish-npm:
     name: Publish npm Packages (OIDC Trusted Publishing)
-    needs: [verify, build, build-macos]
+    needs: [verify, build]
     if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     permissions:
@@ -336,7 +297,7 @@ jobs:
 
   github-release:
     name: Create GitHub Release & Attestations
-    needs: [verify, build, build-macos]
+    needs: [verify, build]
     if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     permissions:
