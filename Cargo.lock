@@ -367,7 +367,7 @@ dependencies = [
 
 [[package]]
 name = "dpdm"
-version = "2.0.0-beta.1"
+version = "2.0.0-beta.2"
 dependencies = [
  "clap",
  "colored",
