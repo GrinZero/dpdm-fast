@@ -159,12 +159,7 @@ jobs:
           set -euo pipefail
           exec clang --target=${{ matrix.clang_target }} -isysroot "${SDKROOT}" "\$@"
           EOF
-          cat > /tmp/macos-ld.sh <<EOF
-          #!/usr/bin/env bash
-          set -euo pipefail
-          exec clang --target=${{ matrix.clang_target }} -isysroot "${SDKROOT}" -fuse-ld=lld -Wno-unused-command-line-argument "\$@"
-          EOF
-          chmod +x /tmp/macos-cc.sh /tmp/macos-ld.sh
+          chmod +x /tmp/macos-cc.sh
 
           TRIPLE_UNDER="${{ matrix.triple }}"
           TRIPLE_UNDER="${TRIPLE_UNDER//-/_}"
@@ -174,7 +169,7 @@ jobs:
             echo "MACOSX_DEPLOYMENT_TARGET=${{ matrix.macos_deployment_target }}"
             echo "CC_${TRIPLE_UNDER}=/tmp/macos-cc.sh"
             echo "AR_${TRIPLE_UNDER}=llvm-ar"
-            echo "CARGO_TARGET_${TRIPLE_UPPER}_LINKER=/tmp/macos-ld.sh"
+            echo "CARGO_TARGET_${TRIPLE_UPPER}_LINKER=ld64.lld"
           } >> "$GITHUB_ENV"
 
       - name: Install Zig & cargo-zigbuild (Linux cross-targets with glibc 2.28 floor)
@@ -195,7 +190,7 @@ jobs:
           if [[ "${{ matrix.use_zigbuild }}" == "true" ]]; then
             cargo zigbuild --release --locked --bin dpdm --target "${{ matrix.zig_target }}"
           elif [[ "${{ matrix.use_macos_lld }}" == "true" ]]; then
-            RUSTFLAGS="-C link-arg=-Wl,-x -C link-arg=-Wl,-dead_strip" cargo build --release --locked --bin dpdm --target "${{ matrix.triple }}"
+            RUSTFLAGS="-C link-arg=-x" cargo build --release --locked --bin dpdm --target "${{ matrix.triple }}"
           else
             cargo build --release --locked --bin dpdm --target "${{ matrix.triple }}"
           fi
@@ -230,7 +225,7 @@ jobs:
             fi
             cp "target/${{ matrix.triple }}/release/libdpdm.so" "native/${{ matrix.triple }}/dpdm.node"
           elif [[ "${{ matrix.use_macos_lld }}" == "true" ]]; then
-            RUSTFLAGS="-C link-arg=-Wl,-x -C link-arg=-Wl,-dead_strip" cargo build --release --locked --lib --features napi --target "${{ matrix.triple }}"
+            RUSTFLAGS="-C link-arg=-x" cargo build --release --locked --lib --features napi --target "${{ matrix.triple }}"
             cp "target/${{ matrix.triple }}/release/libdpdm.dylib" "native/${{ matrix.triple }}/dpdm.node"
           else
             node scripts/build-native.js --release --target "${{ matrix.triple }}"
