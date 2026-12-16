@@ -311,32 +311,7 @@ impl<'a> FastScanner<'a> {
                 break;
             }
 
-            // Detect ASI newline statement boundary
-            if self.saw_newline
-                && self.paren_stack.is_empty()
-                && self.bracket_depth == 0
-                && matches!(
-                    self.scopes.last(),
-                    None | Some(ScopeKind::Block) | Some(ScopeKind::ClassBody)
-                )
-            {
-                if matches!(
-                    self.prev_tok,
-                    TokKind::Ident
-                        | TokKind::Number
-                        | TokKind::String
-                        | TokKind::Template
-                        | TokKind::Regex
-                        | TokKind::RParen
-                        | TokKind::RBracket
-                        | TokKind::RBrace
-                        | TokKind::IncDec
-                ) {
-                    self.at_stmt_start = true;
-                    self.stmt_has_ignore = self.pending_ignore;
-                    self.in_var_decl_lhs = false;
-                }
-            }
+            self.check_asi_after_newline()?;
 
             let b = self.bytes[self.pos];
 
@@ -390,6 +365,96 @@ impl<'a> FastScanner<'a> {
         self.regex_allowed = false;
         self.at_stmt_start = false;
         self.pending_ignore = false;
+    }
+
+    fn check_asi_after_newline(&mut self) -> Result<(), ()> {
+        if !self.saw_newline {
+            return Ok(());
+        }
+
+        let mut exited_type_annot = false;
+        if self.in_type_annotation
+            && self.current_depth() == self.type_annot_depth
+            && self.type_annot_angle_depth == 0
+        {
+            let prev_continues_type = matches!(
+                self.prev_tok,
+                TokKind::Colon
+                    | TokKind::Arrow
+                    | TokKind::Dot
+                    | TokKind::Question
+                    | TokKind::Lt
+                    | TokKind::OtherPunct
+            ) || matches!(
+                self.prev_word,
+                b"as"
+                    | b"satisfies"
+                    | b"extends"
+                    | b"infer"
+                    | b"keyof"
+                    | b"readonly"
+                    | b"typeof"
+                    | b"unique"
+                    | b"is"
+                    | b"asserts"
+                    | b"in"
+                    | b"new"
+            );
+
+            let nb = self.bytes[self.pos];
+            let nb2 = self.bytes.get(self.pos + 1).copied();
+            let next_continues_type = (nb == b'|' && nb2 != Some(b'|'))
+                || (nb == b'&' && nb2 != Some(b'&'))
+                || (nb == b'?' && nb2 != Some(b'.') && nb2 != Some(b'?'))
+                || nb == b':'
+                || nb == b'.'
+                || (nb == b'[' && self.scopes.last() != Some(&ScopeKind::ClassBody))
+                || (nb == b'=' && nb2 == Some(b'>') && !self.type_annot_is_return)
+                || self.peek_word_is(b"extends")
+                || self.peek_word_is(b"is")
+                || self.peek_word_is(b"as")
+                || self.peek_word_is(b"satisfies");
+
+            if !prev_continues_type && !next_continues_type {
+                self.in_type_annotation = false;
+                self.type_annot_is_return = false;
+                exited_type_annot = true;
+            }
+        }
+
+        // Detect ASI newline statement boundary
+        if self.paren_stack.is_empty()
+            && self.bracket_depth == 0
+            && matches!(
+                self.scopes.last(),
+                None | Some(ScopeKind::Block) | Some(ScopeKind::ClassBody)
+            )
+        {
+            let prev_ends_stmt = exited_type_annot
+                || matches!(
+                    self.prev_tok,
+                    TokKind::Ident
+                        | TokKind::Number
+                        | TokKind::String
+                        | TokKind::Template
+                        | TokKind::Regex
+                        | TokKind::RParen
+                        | TokKind::RBracket
+                        | TokKind::RBrace
+                        | TokKind::IncDec
+                )
+                || matches!(
+                    self.prev_word,
+                    b"const" | b"void" | b"null" | b"true" | b"false" | b"this"
+                );
+            if prev_ends_stmt {
+                self.at_stmt_start = true;
+                self.stmt_has_ignore = self.pending_ignore;
+                self.in_var_decl_lhs = false;
+            }
+        }
+
+        Ok(())
     }
 
     fn skip_ws_and_comments(&mut self) -> Result<(), ()> {
@@ -685,9 +750,12 @@ impl<'a> FastScanner<'a> {
                 let next = self.bytes[self.pos];
                 if next == b'(' {
                     if !self.in_type_annotation && !self.in_implements {
-                        // `typeof import(...)` can be a type query or a value
-                        // expression. Let SWC distinguish them under -T.
-                        if self.do_transform && self.prev_word == b"typeof" {
+                        // `typeof import(...)` or generic type arg `fn<import(...)>()`
+                        // can be a type query or a value expression. Let SWC distinguish
+                        // them under -T.
+                        if self.do_transform
+                            && (self.prev_word == b"typeof" || self.prev_tok == TokKind::Lt)
+                        {
                             return Err(());
                         }
                         let ignored = had_pending_ignore || had_stmt_ignore;
@@ -762,14 +830,40 @@ impl<'a> FastScanner<'a> {
             self.pos = saved_pos;
         }
 
-        // In `-T` mode, handle TS type-only constructs and binding references
-        if self.do_transform && !self.pending_imports.is_empty() {
-            if wlen == 9 && first == b'i' && word == b"interface" && (was_at_stmt || self.prev_word == b"export") {
+        // Exit type annotation on expression keywords at the annotation's own depth
+        if self.in_type_annotation
+            && self.current_depth() == self.type_annot_depth
+            && self.type_annot_angle_depth == 0
+        {
+            let ends_type = (wlen == 10 && first == b'i' && word == b"instanceof")
+                || (wlen == 2 && first == b'o' && word == b"of")
+                || (wlen == 2
+                    && first == b'i'
+                    && word == b"in"
+                    && self.paren_stack.last().map(|(k, _)| *k) == Some(ParenKind::ControlCond));
+            if ends_type {
+                self.in_type_annotation = false;
+                self.type_annot_is_return = false;
+            }
+        }
+
+        // In `-T` mode, always handle TS type-only constructs (even when `pending_imports` is empty,
+        // e.g. pure type files containing `import("...").Type` inside `type` / `interface` aliases).
+        if self.do_transform {
+            if wlen == 9
+                && first == b'i'
+                && word == b"interface"
+                && (was_at_stmt || self.prev_word == b"export")
+            {
                 self.skip_ts_interface()?;
                 return Ok(());
             }
 
-            if wlen == 4 && first == b't' && word == b"type" && (was_at_stmt || self.prev_word == b"export") {
+            if wlen == 4
+                && first == b't'
+                && word == b"type"
+                && (was_at_stmt || self.prev_word == b"export")
+            {
                 let saved = self.pos;
                 self.skip_ws_and_comments()?;
                 if self.pos < self.bytes.len() && is_ident_start(self.bytes[self.pos]) {
@@ -790,16 +884,33 @@ impl<'a> FastScanner<'a> {
                 || (wlen == 9 && first == b's' && word == b"satisfies"))
                 && !self.in_type_annotation
             {
-                self.in_type_annotation = true;
-                self.type_annot_depth = self.current_depth();
-                self.type_annot_is_return = false;
-                self.type_annot_angle_depth = 0;
-                self.prev_tok = TokKind::Keyword;
-                self.prev_word = word;
-                self.regex_allowed = false;
-                self.at_stmt_start = false;
-                self.pending_ignore = false;
-                return Ok(());
+                let can_be_type_assertion = !self.in_var_decl_lhs
+                    && self.peek_non_ws_byte() != Some(b':')
+                    && (matches!(
+                        self.prev_tok,
+                        TokKind::Ident
+                            | TokKind::Number
+                            | TokKind::String
+                            | TokKind::Template
+                            | TokKind::Regex
+                            | TokKind::RParen
+                            | TokKind::RBracket
+                            | TokKind::RBrace
+                            | TokKind::IncDec
+                            | TokKind::Gt
+                    ) || matches!(self.prev_word, b"this" | b"true" | b"false" | b"null"));
+                if can_be_type_assertion {
+                    self.in_type_annotation = true;
+                    self.type_annot_depth = self.current_depth();
+                    self.type_annot_is_return = false;
+                    self.type_annot_angle_depth = 0;
+                    self.prev_tok = TokKind::Keyword;
+                    self.prev_word = word;
+                    self.regex_allowed = false;
+                    self.at_stmt_start = false;
+                    self.pending_ignore = false;
+                    return Ok(());
+                }
             }
 
             if wlen == 10 && first == b'i' && word == b"implements" && self.after_class_kw {
@@ -812,7 +923,10 @@ impl<'a> FastScanner<'a> {
                 return Ok(());
             }
 
-            if self.binding_first_byte[first as usize] && self.bindings.contains_key(word) {
+            if !self.pending_imports.is_empty()
+                && self.binding_first_byte[first as usize]
+                && self.bindings.contains_key(word)
+            {
                 self.record_binding_occurrence(word);
             }
         }
@@ -1440,6 +1554,7 @@ impl<'a> FastScanner<'a> {
     fn skip_ts_type_alias(&mut self) -> Result<(), ()> {
         let mut angle = 0usize;
         let mut saw_eq = false;
+        let mut prev_continues_rhs = false;
         let mut p_depth = 0usize;
         let mut b_depth = 0usize;
         let mut k_depth = 0usize;
@@ -1449,11 +1564,18 @@ impl<'a> FastScanner<'a> {
             if self.pos >= self.bytes.len() {
                 break;
             }
-            if saw_eq && self.saw_newline && p_depth == 0 && b_depth == 0 && k_depth == 0 && angle == 0
+            if saw_eq
+                && !prev_continues_rhs
+                && self.saw_newline
+                && p_depth == 0
+                && b_depth == 0
+                && k_depth == 0
+                && angle == 0
             {
                 let nb = self.bytes[self.pos];
                 if !matches!(nb, b'|' | b'&' | b'?' | b':' | b'.' | b'[' | b'<')
                     && !self.peek_word_is(b"extends")
+                    && !self.peek_word_is(b"is")
                 {
                     break;
                 }
@@ -1461,11 +1583,13 @@ impl<'a> FastScanner<'a> {
             let ch = self.bytes[self.pos];
             if ch == b'\'' || ch == b'"' {
                 self.skip_string(ch)?;
+                prev_continues_rhs = false;
                 continue;
             }
             if ch == b'`' {
                 self.pos += 1;
                 self.skip_simple_template()?;
+                prev_continues_rhs = false;
                 continue;
             }
             if ch == b';' && p_depth == 0 && b_depth == 0 && k_depth == 0 && angle == 0 {
@@ -1475,24 +1599,77 @@ impl<'a> FastScanner<'a> {
             if ch == b'=' {
                 if self.pos + 1 < self.bytes.len() && self.bytes[self.pos + 1] == b'>' {
                     self.pos += 2;
+                    prev_continues_rhs = true;
                     continue;
                 }
                 if !saw_eq && p_depth == 0 && b_depth == 0 && k_depth == 0 && angle == 0 {
                     saw_eq = true;
+                    prev_continues_rhs = true;
                 }
                 self.pos += 1;
                 continue;
             }
+            if is_ident_start(ch) {
+                let start = self.pos;
+                self.pos += 1;
+                while self.pos < self.bytes.len() && is_ident_continue(self.bytes[self.pos]) {
+                    self.pos += 1;
+                }
+                let word = &self.bytes[start..self.pos];
+                prev_continues_rhs = matches!(
+                    word,
+                    b"extends"
+                        | b"infer"
+                        | b"keyof"
+                        | b"readonly"
+                        | b"typeof"
+                        | b"unique"
+                        | b"is"
+                        | b"asserts"
+                        | b"in"
+                        | b"new"
+                );
+                continue;
+            }
             match ch {
-                b'(' => p_depth += 1,
-                b')' => p_depth = p_depth.saturating_sub(1),
-                b'{' => b_depth += 1,
-                b'}' => b_depth = b_depth.saturating_sub(1),
-                b'[' => k_depth += 1,
-                b']' => k_depth = k_depth.saturating_sub(1),
-                b'<' => angle += 1,
-                b'>' => angle = angle.saturating_sub(1),
-                _ => {}
+                b'(' => {
+                    p_depth += 1;
+                    prev_continues_rhs = false;
+                }
+                b')' => {
+                    p_depth = p_depth.saturating_sub(1);
+                    prev_continues_rhs = false;
+                }
+                b'{' => {
+                    b_depth += 1;
+                    prev_continues_rhs = false;
+                }
+                b'}' => {
+                    b_depth = b_depth.saturating_sub(1);
+                    prev_continues_rhs = false;
+                }
+                b'[' => {
+                    k_depth += 1;
+                    prev_continues_rhs = false;
+                }
+                b']' => {
+                    k_depth = k_depth.saturating_sub(1);
+                    prev_continues_rhs = false;
+                }
+                b'<' => {
+                    angle += 1;
+                    prev_continues_rhs = false;
+                }
+                b'>' => {
+                    angle = angle.saturating_sub(1);
+                    prev_continues_rhs = false;
+                }
+                b'|' | b'&' | b'?' | b':' | b'.' => {
+                    prev_continues_rhs = true;
+                }
+                _ => {
+                    prev_continues_rhs = false;
+                }
             }
             self.pos += 1;
         }
@@ -1536,38 +1713,63 @@ impl<'a> FastScanner<'a> {
         let bytes = self.bytes;
         let len = bytes.len();
 
-        if self.in_type_annotation
-            && self.current_depth() == self.type_annot_depth
-            && self.type_annot_angle_depth == 0
-        {
-            match b {
-                b';' | b',' | b')' | b']' | b'}' => {
-                    self.in_type_annotation = false;
+        if self.in_type_annotation && self.current_depth() == self.type_annot_depth {
+            if self.type_annot_angle_depth > 0 && matches!(b, b';' | b')' | b']' | b'}') {
+                // An unclosed `<` hit an enclosing delimiter (e.g. `if (x as number < MAX)`).
+                // Fall back to SWC if pending imports exist so nothing after `<` was skipped.
+                if self.do_transform && !self.pending_imports.is_empty() {
+                    return Err(());
                 }
-                b'=' => {
-                    if self.pos + 1 < len && bytes[self.pos + 1] == b'>' {
-                        if self.type_annot_is_return {
+                self.in_type_annotation = false;
+                self.type_annot_is_return = false;
+                self.type_annot_angle_depth = 0;
+            } else if self.type_annot_angle_depth == 0 {
+                match b {
+                    b';' | b',' | b')' | b']' | b'}' => {
+                        self.in_type_annotation = false;
+                        self.type_annot_is_return = false;
+                    }
+                    b'=' => {
+                        if self.pos + 1 < len && bytes[self.pos + 1] == b'>' {
+                            if self.type_annot_is_return {
+                                self.in_type_annotation = false;
+                                self.type_annot_is_return = false;
+                            }
+                        } else {
                             self.in_type_annotation = false;
+                            self.type_annot_is_return = false;
                         }
-                    } else {
-                        self.in_type_annotation = false;
                     }
-                }
-                b'{' => {
-                    if self.type_annot_is_return && self.prev_tok != TokKind::Colon {
-                        self.in_type_annotation = false;
+                    b'{' => {
+                        if self.type_annot_is_return && self.prev_tok != TokKind::Colon {
+                            self.in_type_annotation = false;
+                            self.type_annot_is_return = false;
+                        }
                     }
+                    b'+' | b'-' | b'*' | b'/' | b'%' | b'^' => {
+                        self.in_type_annotation = false;
+                        self.type_annot_is_return = false;
+                    }
+                    b'?' if self.pos + 1 < len
+                        && (bytes[self.pos + 1] == b'?' || bytes[self.pos + 1] == b'.') =>
+                    {
+                        self.in_type_annotation = false;
+                        self.type_annot_is_return = false;
+                    }
+                    b'!' if self.pos + 1 < len && bytes[self.pos + 1] == b'=' => {
+                        self.in_type_annotation = false;
+                        self.type_annot_is_return = false;
+                    }
+                    b'&' if self.pos + 1 < len && bytes[self.pos + 1] == b'&' => {
+                        self.in_type_annotation = false;
+                        self.type_annot_is_return = false;
+                    }
+                    b'|' if self.pos + 1 < len && bytes[self.pos + 1] == b'|' => {
+                        self.in_type_annotation = false;
+                        self.type_annot_is_return = false;
+                    }
+                    _ => {}
                 }
-                b'+' | b'-' | b'*' | b'/' | b'%' => {
-                    self.in_type_annotation = false;
-                }
-                b'&' if self.pos + 1 < len && bytes[self.pos + 1] == b'&' => {
-                    self.in_type_annotation = false;
-                }
-                b'|' if self.pos + 1 < len && bytes[self.pos + 1] == b'|' => {
-                    self.in_type_annotation = false;
-                }
-                _ => {}
             }
         }
 
@@ -2053,6 +2255,7 @@ impl<'a> FastScanner<'a> {
             if self.pos >= self.bytes.len() {
                 return Err(());
             }
+            self.check_asi_after_newline()?;
             let b = self.bytes[self.pos];
             if b == b'\'' || b == b'"' {
                 self.skip_string(b)?;
@@ -2286,14 +2489,182 @@ export const guide = wrap((kind) => {
 
     #[test]
     fn transform_defers_ambiguous_typeof_import_to_swc() {
-        for code in [
-            "type T = typeof import('./types');",
-            "export const result = typeof import('./runtime');",
-        ] {
-            assert!(matches!(
-                scan_dependencies(code, "example.ts", true, false),
-                ScanOutcome::FallbackToSwc
-            ));
+        let ScanOutcome::Deps(type_deps) =
+            scan_dependencies("type T = typeof import('./types');", "example.ts", true, false)
+        else {
+            panic!("type alias should be skipped directly without fallback");
+        };
+        assert!(type_deps.is_empty());
+
+        assert!(matches!(
+            scan_dependencies(
+                "export const result = typeof import('./runtime');",
+                "example.ts",
+                true,
+                false
+            ),
+            ScanOutcome::FallbackToSwc
+        ));
+    }
+
+    #[test]
+    fn transform_keeps_runtime_imports_after_semicolonless_type_annotations() {
+        // Repro 1: semicolon-less `let` type annotations followed by `export async function` (PicList)
+        let code_let = r#"
+import dbChecker from './dbChecker'
+import { PicGo } from 'piclist'
+import { executeBundledNpm } from './bundledNpm'
+import { DesktopPluginHandler } from './pluginHandler'
+
+let picgo: PicGo
+let logger: PicGo['log']
+
+export async function initPicGo(configFilePath: string): Promise<void> {
+  dbChecker(configFilePath)
+  const instance = await PicGo.create(configFilePath)
+  instance.pluginHandler = new DesktopPluginHandler(instance, executeBundledNpm)
+  picgo = instance
+  logger = instance.log
+}
+"#;
+        let ScanOutcome::Deps(deps) = scan_dependencies(code_let, "index.ts", true, false) else {
+            panic!("should not fallback");
+        };
+        let reqs: Vec<&str> = deps.iter().map(|d| d.request.as_ref()).collect();
+        assert_eq!(
+            reqs,
+            vec!["./dbChecker", "piclist", "./bundledNpm", "./pluginHandler"]
+        );
+
+        // Repro 2: semicolon-less `as const satisfies ...` followed by `export async function` (voidauth)
+        let code_satisfies = r#"
+import { TABLES } from './tables'
+import { db } from './db'
+import { PROTECTED_SCOPES, PROTECTED_CLAIMS_SET } from './constants'
+import type { CustomClaim } from './types'
+
+const defaultClaims = {
+  groups: ['groups'],
+} as const satisfies Partial<Record<typeof PROTECTED_SCOPES[number], string[]>>
+
+export async function getCustomClaimsRecords(): Promise<CustomClaim[]> {
+  return (await db().select().table<CustomClaim>(TABLES.CUSTOM_CLAIM))
+    .filter(c => !PROTECTED_CLAIMS_SET.has(c.claim))
+}
+"#;
+        let ScanOutcome::Deps(deps2) = scan_dependencies(code_satisfies, "claims.ts", true, false)
+        else {
+            panic!("should not fallback");
+        };
+        let reqs2: Vec<&str> = deps2.iter().map(|d| d.request.as_ref()).collect();
+        assert_eq!(reqs2, vec!["./tables", "./db", "./constants"]);
+
+        // Repro 3: semicolon-less class field type annotation & `as Type` before constructor/methods (voidauth / uniwind)
+        let code_class = r#"
+import { ColorScheme, StyleDependency } from './consts'
+import { UniwindListener } from './listener'
+import type { ThemeName } from './types'
+
+export class Builder {
+  payloadType: ThemeName
+  #currentTheme = this.colorScheme as ThemeName
+
+  constructor() {
+    const c = ColorScheme.Light
+    UniwindListener.notify([StyleDependency.Theme, c])
+  }
+}
+"#;
+        let ScanOutcome::Deps(deps3) = scan_dependencies(code_class, "builder.ts", true, false)
+        else {
+            panic!("should not fallback");
+        };
+        let reqs3: Vec<&str> = deps3.iter().map(|d| d.request.as_ref()).collect();
+        assert_eq!(reqs3, vec!["./consts", "./listener"]);
+
+        // Repro 4: semicolon-less `as string` followed by runtime call + `??` / `instanceof` / `{ as: Val }`
+        let code_as = r#"
+import { stringCompare } from './utils'
+import { FallbackVal } from './fallback'
+import { MyClass } from './myclass'
+import { PropVal } from './propval'
+
+export function check(a: unknown, b: unknown) {
+  const x = a as string
+  const y = (b as string ?? FallbackVal)
+  const z = x as any instanceof MyClass
+  const obj = { as: PropVal }
+  return stringCompare(x, String(y)) && z && obj
+}
+"#;
+        let ScanOutcome::Deps(deps4) = scan_dependencies(code_as, "url.ts", true, false) else {
+            panic!("should not fallback");
+        };
+        let reqs4: Vec<&str> = deps4.iter().map(|d| d.request.as_ref()).collect();
+        assert_eq!(reqs4, vec!["./utils", "./fallback", "./myclass", "./propval"]);
+    }
+
+    #[test]
+    fn transform_keeps_multiline_union_type_only_elided() {
+        let code = r#"
+import { TypeA } from './type-a'
+import { TypeB } from './type-b'
+import { runtimeFn } from './runtime'
+
+let value: TypeA
+  | TypeB
+
+export const out = runtimeFn()
+"#;
+        let ScanOutcome::Deps(deps) = scan_dependencies(code, "union.ts", true, false) else {
+            panic!("should not fallback");
+        };
+        let reqs: Vec<&str> = deps.iter().map(|d| d.request.as_ref()).collect();
+        assert_eq!(reqs, vec!["./runtime"]);
+    }
+
+    #[test]
+    fn transform_strips_type_position_import_in_pure_type_files() {
+        let code = r#"
+export type HandleComboChatOptions = {
+  scheduleTime?: number;
+  endpointCapability?: import("../../config/comboEndpoints.ts").ComboEndpoint;
+};
+
+export interface ExtraOptions {
+  nested?: import("./other.ts").Nested;
+}
+
+export type MultilineAlias =
+  import("./multiline.ts").Target
+
+export const marker = 1;
+"#;
+        let ScanOutcome::Deps(deps) = scan_dependencies(code, "types.ts", true, false) else {
+            panic!("should not fallback");
+        };
+        assert!(deps.is_empty(), "expected no runtime deps, got: {:?}", deps);
+    }
+
+    #[test]
+    fn transform_handles_comparison_lt_after_as_without_dropping_value() {
+        let code = r#"
+import { MAX_LIMIT } from './limits'
+import { onOverflow } from './overflow'
+
+export function guard(x: unknown) {
+  if (x as number < MAX_LIMIT) {
+    return onOverflow()
+  }
+}
+"#;
+        // Must either keep both imports directly or safely fall back to SWC
+        match scan_dependencies(code, "guard.ts", true, false) {
+            ScanOutcome::FallbackToSwc => {}
+            ScanOutcome::Deps(deps) => {
+                let reqs: Vec<&str> = deps.iter().map(|d| d.request.as_ref()).collect();
+                assert_eq!(reqs, vec!["./limits", "./overflow"]);
+            }
         }
     }
 
