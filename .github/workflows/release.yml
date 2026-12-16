@@ -159,7 +159,17 @@ jobs:
           set -euo pipefail
           exec clang --target=${{ matrix.clang_target }} -isysroot "${SDKROOT}" "\$@"
           EOF
-          chmod +x /tmp/macos-cc.sh
+          cat > /tmp/macos-ld.sh <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          args=()
+          for arg in "$@"; do
+            [[ "$arg" == "-Wl" ]] && continue
+            args+=("$arg")
+          done
+          exec ld64.lld "${args[@]}"
+          EOF
+          chmod +x /tmp/macos-cc.sh /tmp/macos-ld.sh
 
           TRIPLE_UNDER="${{ matrix.triple }}"
           TRIPLE_UNDER="${TRIPLE_UNDER//-/_}"
@@ -169,7 +179,7 @@ jobs:
             echo "MACOSX_DEPLOYMENT_TARGET=${{ matrix.macos_deployment_target }}"
             echo "CC_${TRIPLE_UNDER}=/tmp/macos-cc.sh"
             echo "AR_${TRIPLE_UNDER}=llvm-ar"
-            echo "CARGO_TARGET_${TRIPLE_UPPER}_LINKER=ld64.lld"
+            echo "CARGO_TARGET_${TRIPLE_UPPER}_LINKER=/tmp/macos-ld.sh"
           } >> "$GITHUB_ENV"
 
       - name: Install Zig & cargo-zigbuild (Linux cross-targets with glibc 2.28 floor)
