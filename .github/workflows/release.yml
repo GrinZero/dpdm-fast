@@ -65,14 +65,18 @@ jobs:
         include:
           - triple: aarch64-apple-darwin
             os: ubuntu-latest
-            use_zigbuild: true
-            zig_target: aarch64-apple-darwin
+            use_zigbuild: false
+            use_macos_lld: true
+            clang_target: arm64-apple-macos11.0
+            macos_deployment_target: '11.0'
             archive_ext: tar.xz
             publish_npm: true
           - triple: x86_64-apple-darwin
             os: ubuntu-latest
-            use_zigbuild: true
-            zig_target: x86_64-apple-darwin
+            use_zigbuild: false
+            use_macos_lld: true
+            clang_target: x86_64-apple-macos10.15
+            macos_deployment_target: '10.15'
             archive_ext: tar.xz
             publish_npm: true
           - triple: x86_64-unknown-linux-gnu
@@ -126,7 +130,54 @@ jobs:
         with:
           key: release-${{ matrix.triple }}
 
-      - name: Install Zig & cargo-zigbuild (Linux & macOS cross-targets)
+      - name: Cache macOS SDK (for Linux -> macOS ld64.lld cross-linking)
+        if: matrix.use_macos_lld
+        id: cache-macos-sdk
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/macos-sdk/MacOSX14.5.sdk
+          key: macos-sdk-14.5-v1
+
+      - name: Setup clang, ld64.lld & MacOSX14.5.sdk (macOS cross-targets)
+        if: matrix.use_macos_lld
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm
+
+          SDK_BASE="$HOME/.cache/macos-sdk"
+          SDKROOT="$SDK_BASE/MacOSX14.5.sdk"
+          if [[ ! -d "$SDKROOT" ]]; then
+            mkdir -p "$SDK_BASE"
+            curl -fsSL "https://github.com/joseluisq/macosx-sdks/releases/download/14.5/MacOSX14.5.sdk.tar.xz" \
+              | tar -xJ -C "$SDK_BASE"
+          fi
+
+          cat > /tmp/macos-cc.sh <<EOF
+          #!/usr/bin/env bash
+          set -euo pipefail
+          exec clang --target=${{ matrix.clang_target }} -isysroot "${SDKROOT}" "\$@"
+          EOF
+          cat > /tmp/macos-ld.sh <<EOF
+          #!/usr/bin/env bash
+          set -euo pipefail
+          exec clang --target=${{ matrix.clang_target }} -isysroot "${SDKROOT}" -fuse-ld=lld -Wno-unused-command-line-argument "\$@"
+          EOF
+          chmod +x /tmp/macos-cc.sh /tmp/macos-ld.sh
+
+          TRIPLE_UNDER="${{ matrix.triple }}"
+          TRIPLE_UNDER="${TRIPLE_UNDER//-/_}"
+          TRIPLE_UPPER="${TRIPLE_UNDER^^}"
+          {
+            echo "SDKROOT=${SDKROOT}"
+            echo "MACOSX_DEPLOYMENT_TARGET=${{ matrix.macos_deployment_target }}"
+            echo "CC_${TRIPLE_UNDER}=/tmp/macos-cc.sh"
+            echo "AR_${TRIPLE_UNDER}=llvm-ar"
+            echo "CARGO_TARGET_${TRIPLE_UPPER}_LINKER=/tmp/macos-ld.sh"
+          } >> "$GITHUB_ENV"
+
+      - name: Install Zig & cargo-zigbuild (Linux cross-targets with glibc 2.28 floor)
         if: matrix.use_zigbuild
         uses: mlugg/setup-zig@v2
         with:
@@ -143,6 +194,8 @@ jobs:
           set -euo pipefail
           if [[ "${{ matrix.use_zigbuild }}" == "true" ]]; then
             cargo zigbuild --release --locked --bin dpdm --target "${{ matrix.zig_target }}"
+          elif [[ "${{ matrix.use_macos_lld }}" == "true" ]]; then
+            RUSTFLAGS="-C link-arg=-Wl,-x -C link-arg=-Wl,-dead_strip" cargo build --release --locked --bin dpdm --target "${{ matrix.triple }}"
           else
             cargo build --release --locked --bin dpdm --target "${{ matrix.triple }}"
           fi
@@ -172,16 +225,13 @@ jobs:
           if [[ "${{ matrix.use_zigbuild }}" == "true" ]]; then
             if [[ "${{ matrix.triple }}" == *"linux-musl"* ]]; then
               RUSTFLAGS="-C target-feature=-crt-static" cargo zigbuild --release --locked --lib --features napi --target "${{ matrix.zig_target }}"
-            elif [[ "${{ matrix.triple }}" == *"apple-darwin"* ]]; then
-              RUSTFLAGS="-C link-arg=-s -C link-arg=-Wl,-dead_strip" cargo zigbuild --release --locked --lib --features napi --target "${{ matrix.zig_target }}"
             else
               cargo zigbuild --release --locked --lib --features napi --target "${{ matrix.zig_target }}"
             fi
-            if [[ "${{ matrix.triple }}" == *"apple-darwin"* ]]; then
-              cp "target/${{ matrix.triple }}/release/libdpdm.dylib" "native/${{ matrix.triple }}/dpdm.node"
-            else
-              cp "target/${{ matrix.triple }}/release/libdpdm.so" "native/${{ matrix.triple }}/dpdm.node"
-            fi
+            cp "target/${{ matrix.triple }}/release/libdpdm.so" "native/${{ matrix.triple }}/dpdm.node"
+          elif [[ "${{ matrix.use_macos_lld }}" == "true" ]]; then
+            RUSTFLAGS="-C link-arg=-Wl,-x -C link-arg=-Wl,-dead_strip" cargo build --release --locked --lib --features napi --target "${{ matrix.triple }}"
+            cp "target/${{ matrix.triple }}/release/libdpdm.dylib" "native/${{ matrix.triple }}/dpdm.node"
           else
             node scripts/build-native.js --release --target "${{ matrix.triple }}"
           fi
