@@ -88,6 +88,24 @@ impl TsConfigProject {
             compiled_paths.push((compiled_pat, compiled_targets));
         }
 
+        // Sort compiled_paths to match TypeScript's `matchPatternOrExact` precedence:
+        // 1. Exact matches (no `*`) always take priority over wildcard patterns
+        // 2. Wildcard patterns sorted by longest static prefix descending, then longest suffix descending
+        // 3. Multi-wildcard regex patterns last
+        compiled_paths.sort_by_key(|(pat, _)| match pat {
+            CompiledAliasPattern::Exact(_) => {
+                (0u8, std::cmp::Reverse(0usize), std::cmp::Reverse(0usize))
+            }
+            CompiledAliasPattern::PrefixSuffix { prefix, suffix } => (
+                1u8,
+                std::cmp::Reverse(prefix.len()),
+                std::cmp::Reverse(suffix.len()),
+            ),
+            CompiledAliasPattern::MultiWildcard(_) => {
+                (2u8, std::cmp::Reverse(0usize), std::cmp::Reverse(0usize))
+            }
+        });
+
         Self {
             dir,
             base_url,
@@ -191,12 +209,59 @@ impl TsConfigResolver {
             return None;
         }
         let canonical_ctx = self.fs_cache.canonicalize(context_dir);
-        let best = projects
+        let max_len = projects
             .iter()
             .filter(|p| canonical_ctx.starts_with(&p.dir))
-            .max_by_key(|p| p.dir.as_os_str().len())
-            .unwrap_or(&projects[0]);
-        Some(Arc::clone(best))
+            .map(|p| p.dir.as_os_str().len())
+            .max();
+        let best = match max_len {
+            Some(ml) => {
+                let matching: Vec<&Arc<TsConfigProject>> = projects
+                    .iter()
+                    .filter(|p| canonical_ctx.starts_with(&p.dir) && p.dir.as_os_str().len() == ml)
+                    .collect();
+                if matching.len() == 1 {
+                    Arc::clone(matching[0])
+                } else {
+                    // When multiple referenced tsconfigs share the exact same deepest directory
+                    // (e.g. `tsconfig.json` referencing `./tsconfig.node.json`, or a Vite solution
+                    // `tsconfig.json` referencing `./tsconfig.app.json` + `./tsconfig.node.json`),
+                    // pick the first project that defines `paths` or `base_url` as the anchor and
+                    // merge additional paths from same-dir siblings sharing the same alias root.
+                    let anchor = matching
+                        .iter()
+                        .copied()
+                        .find(|p| !p.paths.is_empty() || p.base_url.is_some())
+                        .unwrap_or(matching[0]);
+                    let mut merged_paths = anchor.paths.clone();
+                    for proj in &matching {
+                        if std::ptr::eq(Arc::as_ptr(proj), Arc::as_ptr(anchor)) {
+                            continue;
+                        }
+                        if proj.alias_root_path != anchor.alias_root_path {
+                            continue;
+                        }
+                        for (k, v) in &proj.paths {
+                            if !merged_paths.iter().any(|(ek, _)| ek == k) {
+                                merged_paths.push((k.clone(), v.clone()));
+                            }
+                        }
+                    }
+                    if merged_paths.len() == anchor.paths.len() {
+                        Arc::clone(anchor)
+                    } else {
+                        Arc::new(TsConfigProject::from_raw(
+                            anchor.dir.clone(),
+                            anchor.base_url.clone(),
+                            merged_paths,
+                            Some(&self.fs_cache),
+                        ))
+                    }
+                }
+            }
+            None => Arc::clone(&projects[0]),
+        };
+        Some(best)
     }
 
     fn find_nearest_tsconfig_cached(&self, context_dir: &Path) -> Option<PathBuf> {
@@ -493,5 +558,171 @@ pub fn find_nearest_tsconfig(context_dir: &Path) -> Option<PathBuf> {
             }
             _ => return None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "dpdm_tsconfig_test_{}_{}_{}",
+            label,
+            std::process::id(),
+            ts
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn compiled_paths_prioritize_exact_and_longest_prefix_over_wildcard() {
+        let dir = make_temp_dir("paths_precedence");
+        let tsconfig_path = dir.join("tsconfig.json");
+        fs::write(
+            &tsconfig_path,
+            r#"{
+  "compilerOptions": {
+    "paths": {
+      "@lobehub/ui/*": ["./src/*"],
+      "@lobehub/ui/form": ["./src/FormKit"],
+      "@lobehub/ui/mdx/*": ["./src/mdx/*"],
+      "*": ["./fallback/*"]
+    }
+  }
+}"#,
+        )
+        .unwrap();
+
+        let resolver = TsConfigResolver::new(Some(tsconfig_path));
+        let proj = resolver.resolve_project_arc(&dir).expect("project loaded");
+
+        let match_first = |req: &str| -> Option<String> {
+            for (pat, targets) in &proj.compiled_paths {
+                if let Some(wc) = pat.match_wildcard(req) {
+                    return Some(targets[0].apply(&proj.alias_root_path, wc));
+                }
+            }
+            None
+        };
+
+        let form_path = match_first("@lobehub/ui/form").unwrap().replace('\\', "/");
+        assert!(
+            form_path.ends_with("/src/FormKit"),
+            "exact path must beat wildcard `@lobehub/ui/*`, got: {}",
+            form_path
+        );
+
+        let mdx_path = match_first("@lobehub/ui/mdx/Code").unwrap().replace('\\', "/");
+        assert!(
+            mdx_path.ends_with("/src/mdx/Code"),
+            "longer prefix `@lobehub/ui/mdx/*` must beat `@lobehub/ui/*`, got: {}",
+            mdx_path
+        );
+
+        let other_path = match_first("@lobehub/ui/Button").unwrap().replace('\\', "/");
+        assert!(
+            other_path.ends_with("/src/Button"),
+            "wildcard `@lobehub/ui/*` should still match other subpaths, got: {}",
+            other_path
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_dir_tsconfig_reference_does_not_override_root_paths() {
+        // Repro: KittyCAD root tsconfig.json with paths referencing empty ./tsconfig.node.json
+        let dir = make_temp_dir("same_dir_ref");
+        let src_dir = dir.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let root_ts = dir.join("tsconfig.json");
+        let node_ts = dir.join("tsconfig.node.json");
+        fs::write(
+            &root_ts,
+            r#"{
+  "compilerOptions": {
+    "paths": {
+      "@src/*": ["./src/*"]
+    }
+  },
+  "references": [{ "path": "./tsconfig.node.json" }]
+}"#,
+        )
+        .unwrap();
+        fs::write(
+            &node_ts,
+            r#"{
+  "compilerOptions": {
+    "composite": true
+  }
+}"#,
+        )
+        .unwrap();
+
+        let resolver = TsConfigResolver::new(Some(root_ts));
+        let proj = resolver
+            .resolve_project_arc(&src_dir)
+            .expect("project loaded");
+        assert!(
+            proj.paths.iter().any(|(k, _)| k == "@src/*"),
+            "root tsconfig paths must not be shadowed by empty sibling tsconfig.node.json: {:?}",
+            proj.paths
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vite_solution_tsconfig_inherits_referenced_same_dir_paths() {
+        let dir = make_temp_dir("vite_solution_ref");
+        let src_dir = dir.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let root_ts = dir.join("tsconfig.json");
+        let app_ts = dir.join("tsconfig.app.json");
+        let node_ts = dir.join("tsconfig.node.json");
+        fs::write(
+            &root_ts,
+            r#"{
+  "files": [],
+  "references": [
+    { "path": "./tsconfig.app.json" },
+    { "path": "./tsconfig.node.json" }
+  ]
+}"#,
+        )
+        .unwrap();
+        fs::write(
+            &app_ts,
+            r#"{
+  "compilerOptions": {
+    "paths": {
+      "@/*": ["./src/*"]
+    }
+  }
+}"#,
+        )
+        .unwrap();
+        fs::write(&node_ts, r#"{ "compilerOptions": {} }"#).unwrap();
+
+        let resolver = TsConfigResolver::new(Some(root_ts));
+        let proj = resolver
+            .resolve_project_arc(&src_dir)
+            .expect("project loaded");
+        assert!(
+            proj.paths.iter().any(|(k, _)| k == "@/*"),
+            "solution tsconfig should pick up paths from sibling tsconfig.app.json: {:?}",
+            proj.paths
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
