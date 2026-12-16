@@ -190,7 +190,7 @@ jobs:
           if [[ "${{ matrix.use_zigbuild }}" == "true" ]]; then
             cargo zigbuild --release --locked --bin dpdm --target "${{ matrix.zig_target }}"
           elif [[ "${{ matrix.use_macos_lld }}" == "true" ]]; then
-            RUSTFLAGS="-C linker-flavor=darwin-lld -C link-arg=-x" cargo build --release --locked --bin dpdm --target "${{ matrix.triple }}"
+            RUSTFLAGS="-C linker-flavor=ld64.lld -C link-arg=-x" cargo build --release --locked --bin dpdm --target "${{ matrix.triple }}"
           else
             cargo build --release --locked --bin dpdm --target "${{ matrix.triple }}"
           fi
@@ -225,7 +225,7 @@ jobs:
             fi
             cp "target/${{ matrix.triple }}/release/libdpdm.so" "native/${{ matrix.triple }}/dpdm.node"
           elif [[ "${{ matrix.use_macos_lld }}" == "true" ]]; then
-            RUSTFLAGS="-C linker-flavor=darwin-lld -C link-arg=-x" cargo build --release --locked --lib --features napi --target "${{ matrix.triple }}"
+            RUSTFLAGS="-C linker-flavor=ld64.lld -C link-arg=-x" cargo build --release --locked --lib --features napi --target "${{ matrix.triple }}"
             cp "target/${{ matrix.triple }}/release/libdpdm.dylib" "native/${{ matrix.triple }}/dpdm.node"
           else
             node scripts/build-native.js --release --target "${{ matrix.triple }}"
