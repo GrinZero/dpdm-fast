@@ -34,6 +34,19 @@ enum ScopeKind {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TypeAnnotMode {
+    Normal,
+    Return,
+    AngleOnly,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct ClassHeader {
+    depth: (usize, usize, usize),
+    in_implements: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TokKind {
     Start,
     Ident,
@@ -180,13 +193,12 @@ pub fn scan_dependencies<'a>(
         bracket_depth: 0,
         in_type_annotation: false,
         type_annot_depth: (0, 0, 0),
-        type_annot_is_return: false,
+        type_annot_mode: TypeAnnotMode::Normal,
         type_annot_angle_depth: 0,
         ternary_depths: Vec::new(),
         in_var_decl_lhs: false,
         expect_param_list: false,
-        after_class_kw: false,
-        in_implements: false,
+        class_headers: Vec::new(),
         saw_non_import_stmt: false,
         deps: Vec::with_capacity(8),
         dep_keep: Vec::with_capacity(8),
@@ -262,13 +274,12 @@ struct FastScanner<'a> {
 
     in_type_annotation: bool,
     type_annot_depth: (usize, usize, usize),
-    type_annot_is_return: bool,
+    type_annot_mode: TypeAnnotMode,
     type_annot_angle_depth: usize,
     ternary_depths: Vec<(usize, usize, usize)>,
     in_var_decl_lhs: bool,
     expect_param_list: bool,
-    after_class_kw: bool,
-    in_implements: bool,
+    class_headers: Vec<ClassHeader>,
     saw_non_import_stmt: bool,
 
     deps: Vec<RawDep<'a>>,
@@ -282,6 +293,25 @@ impl<'a> FastScanner<'a> {
     #[inline]
     fn current_depth(&self) -> (usize, usize, usize) {
         (self.paren_stack.len(), self.scopes.len(), self.bracket_depth)
+    }
+
+    #[inline]
+    fn in_implements(&self) -> bool {
+        self.class_headers.last().is_some_and(|h| h.in_implements)
+    }
+
+    #[inline]
+    fn at_class_header_depth(&self) -> bool {
+        self.class_headers
+            .last()
+            .is_some_and(|h| h.depth == self.current_depth())
+    }
+
+    #[inline]
+    fn exit_type_annotation(&mut self) {
+        self.in_type_annotation = false;
+        self.type_annot_mode = TypeAnnotMode::Normal;
+        self.type_annot_angle_depth = 0;
     }
 
     fn run(&mut self) -> Result<(), ()> {
@@ -351,7 +381,11 @@ impl<'a> FastScanner<'a> {
             self.handle_punct(b)?;
         }
 
-        if !self.paren_stack.is_empty() || !self.scopes.is_empty() || self.bracket_depth != 0 {
+        if !self.paren_stack.is_empty()
+            || !self.scopes.is_empty()
+            || self.bracket_depth != 0
+            || !self.class_headers.is_empty()
+        {
             return Err(());
         }
 
@@ -409,15 +443,16 @@ impl<'a> FastScanner<'a> {
                 || nb == b':'
                 || nb == b'.'
                 || (nb == b'[' && self.scopes.last() != Some(&ScopeKind::ClassBody))
-                || (nb == b'=' && nb2 == Some(b'>') && !self.type_annot_is_return)
+                || (nb == b'='
+                    && nb2 == Some(b'>')
+                    && self.type_annot_mode != TypeAnnotMode::Return)
                 || self.peek_word_is(b"extends")
                 || self.peek_word_is(b"is")
                 || self.peek_word_is(b"as")
                 || self.peek_word_is(b"satisfies");
 
             if !prev_continues_type && !next_continues_type {
-                self.in_type_annotation = false;
-                self.type_annot_is_return = false;
+                self.exit_type_annotation();
                 exited_type_annot = true;
             }
         }
@@ -749,7 +784,7 @@ impl<'a> FastScanner<'a> {
             if self.pos < self.bytes.len() {
                 let next = self.bytes[self.pos];
                 if next == b'(' {
-                    if !self.in_type_annotation && !self.in_implements {
+                    if !self.in_type_annotation && !self.in_implements() {
                         // `typeof import(...)` or generic type arg `fn<import(...)>()`
                         // can be a type query or a value expression. Let SWC distinguish
                         // them under -T.
@@ -813,7 +848,7 @@ impl<'a> FastScanner<'a> {
             && first == b'r'
             && word == b"require"
             && !self.in_type_annotation
-            && !self.in_implements
+            && !self.in_implements()
             && !matches!(
                 self.prev_word,
                 b"function" | b"class" | b"get" | b"set" | b"async"
@@ -842,8 +877,7 @@ impl<'a> FastScanner<'a> {
                     && word == b"in"
                     && self.paren_stack.last().map(|(k, _)| *k) == Some(ParenKind::ControlCond));
             if ends_type {
-                self.in_type_annotation = false;
-                self.type_annot_is_return = false;
+                self.exit_type_annotation();
             }
         }
 
@@ -902,7 +936,7 @@ impl<'a> FastScanner<'a> {
                 if can_be_type_assertion {
                     self.in_type_annotation = true;
                     self.type_annot_depth = self.current_depth();
-                    self.type_annot_is_return = false;
+                    self.type_annot_mode = TypeAnnotMode::Normal;
                     self.type_annot_angle_depth = 0;
                     self.prev_tok = TokKind::Keyword;
                     self.prev_word = word;
@@ -913,8 +947,15 @@ impl<'a> FastScanner<'a> {
                 }
             }
 
-            if wlen == 10 && first == b'i' && word == b"implements" && self.after_class_kw {
-                self.in_implements = true;
+            if wlen == 10
+                && first == b'i'
+                && word == b"implements"
+                && !self.in_type_annotation
+                && self.at_class_header_depth()
+            {
+                if let Some(h) = self.class_headers.last_mut() {
+                    h.in_implements = true;
+                }
                 self.prev_tok = TokKind::Keyword;
                 self.prev_word = word;
                 self.regex_allowed = false;
@@ -936,8 +977,48 @@ impl<'a> FastScanner<'a> {
                 (5, b'c') if word == b"const" => self.in_var_decl_lhs = true,
                 (3, b'l') if word == b"let" => self.in_var_decl_lhs = true,
                 (3, b'v') if word == b"var" => self.in_var_decl_lhs = true,
-                (8, b'f') if word == b"function" => self.expect_param_list = true,
-                (5, b'c') if word == b"class" => self.after_class_kw = true,
+                (8, b'f') if word == b"function" => {
+                    if !self.in_type_annotation && self.at_class_header_depth() {
+                        return Err(());
+                    }
+                    self.expect_param_list = true;
+                }
+                (5, b'c') if word == b"class" => {
+                    if !self.in_type_annotation && !self.in_implements() {
+                        let next_byte = self.peek_next_code_byte();
+                        let is_class_member_name = self.scopes.last()
+                            == Some(&ScopeKind::ClassBody)
+                            && (self.at_stmt_start
+                                || matches!(
+                                    self.prev_word,
+                                    b"public"
+                                        | b"private"
+                                        | b"protected"
+                                        | b"static"
+                                        | b"readonly"
+                                        | b"override"
+                                        | b"abstract"
+                                        | b"accessor"
+                                        | b"declare"
+                                        | b"get"
+                                        | b"set"
+                                        | b"async"
+                                ));
+                        let is_obj_member_name = self.scopes.last() == Some(&ScopeKind::Object)
+                            && (matches!(next_byte, Some(b':') | Some(b'('))
+                                || (next_byte == Some(b'<')
+                                    && (matches!(self.prev_tok, TokKind::LBrace | TokKind::Comma)
+                                        || matches!(self.prev_word, b"get" | b"set" | b"async"))));
+                        let next_starts_class = next_byte
+                            .is_some_and(|nb| nb == b'{' || nb == b'<' || is_ident_start(nb));
+                        if !is_class_member_name && !is_obj_member_name && next_starts_class {
+                            self.class_headers.push(ClassHeader {
+                                depth: self.current_depth(),
+                                in_implements: false,
+                            });
+                        }
+                    }
+                }
                 _ => {}
             }
             if was_at_stmt && word != b"import" && word != b"export" {
@@ -958,7 +1039,7 @@ impl<'a> FastScanner<'a> {
     }
 
     fn record_binding_occurrence(&mut self, word: &'a [u8]) {
-        if self.in_type_annotation || self.in_implements {
+        if self.in_type_annotation || self.in_implements() {
             return;
         }
 
@@ -1047,6 +1128,52 @@ impl<'a> FastScanner<'a> {
     #[inline]
     fn peek_non_ws_byte(&self) -> Option<u8> {
         self.bytes.get(self.skip_ws_peek(self.pos)).copied()
+    }
+
+    fn peek_next_code_byte(&self) -> Option<u8> {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut i = self.pos;
+        while i < len {
+            let b = bytes[i];
+            if is_ws(b) {
+                i += 1;
+                continue;
+            }
+            if b == b'/' && i + 1 < len {
+                if bytes[i + 1] == b'/' {
+                    match memchr(b'\n', &bytes[i + 2..]) {
+                        Some(rel) => i = i + 2 + rel + 1,
+                        None => return None,
+                    }
+                    continue;
+                }
+                if bytes[i + 1] == b'*' {
+                    let mut j = i + 2;
+                    let mut closed = false;
+                    while j < len {
+                        match memchr(b'*', &bytes[j..]) {
+                            Some(rel) => {
+                                let star = j + rel;
+                                if star + 1 < len && bytes[star + 1] == b'/' {
+                                    i = star + 2;
+                                    closed = true;
+                                    break;
+                                }
+                                j = star + 1;
+                            }
+                            None => return None,
+                        }
+                    }
+                    if !closed {
+                        return None;
+                    }
+                    continue;
+                }
+            }
+            return Some(b);
+        }
+        None
     }
 
     fn try_parse_call_dep(&mut self, kind: DependencyKind, ignored: bool) -> Result<bool, ()> {
@@ -1720,53 +1847,44 @@ impl<'a> FastScanner<'a> {
                 if self.do_transform && !self.pending_imports.is_empty() {
                     return Err(());
                 }
-                self.in_type_annotation = false;
-                self.type_annot_is_return = false;
-                self.type_annot_angle_depth = 0;
+                self.exit_type_annotation();
             } else if self.type_annot_angle_depth == 0 {
                 match b {
                     b';' | b',' | b')' | b']' | b'}' => {
-                        self.in_type_annotation = false;
-                        self.type_annot_is_return = false;
+                        self.exit_type_annotation();
                     }
                     b'=' => {
                         if self.pos + 1 < len && bytes[self.pos + 1] == b'>' {
-                            if self.type_annot_is_return {
-                                self.in_type_annotation = false;
-                                self.type_annot_is_return = false;
+                            if self.type_annot_mode == TypeAnnotMode::Return {
+                                self.exit_type_annotation();
                             }
                         } else {
-                            self.in_type_annotation = false;
-                            self.type_annot_is_return = false;
+                            self.exit_type_annotation();
                         }
                     }
                     b'{' => {
-                        if self.type_annot_is_return && self.prev_tok != TokKind::Colon {
-                            self.in_type_annotation = false;
-                            self.type_annot_is_return = false;
+                        if self.type_annot_mode == TypeAnnotMode::Return
+                            && self.prev_tok != TokKind::Colon
+                        {
+                            self.exit_type_annotation();
                         }
                     }
                     b'+' | b'-' | b'*' | b'/' | b'%' | b'^' => {
-                        self.in_type_annotation = false;
-                        self.type_annot_is_return = false;
+                        self.exit_type_annotation();
                     }
                     b'?' if self.pos + 1 < len
                         && (bytes[self.pos + 1] == b'?' || bytes[self.pos + 1] == b'.') =>
                     {
-                        self.in_type_annotation = false;
-                        self.type_annot_is_return = false;
+                        self.exit_type_annotation();
                     }
                     b'!' if self.pos + 1 < len && bytes[self.pos + 1] == b'=' => {
-                        self.in_type_annotation = false;
-                        self.type_annot_is_return = false;
+                        self.exit_type_annotation();
                     }
                     b'&' if self.pos + 1 < len && bytes[self.pos + 1] == b'&' => {
-                        self.in_type_annotation = false;
-                        self.type_annot_is_return = false;
+                        self.exit_type_annotation();
                     }
                     b'|' if self.pos + 1 < len && bytes[self.pos + 1] == b'|' => {
-                        self.in_type_annotation = false;
-                        self.type_annot_is_return = false;
+                        self.exit_type_annotation();
                     }
                     _ => {}
                 }
@@ -1791,17 +1909,24 @@ impl<'a> FastScanner<'a> {
                 }
             }
             b'<' => {
-                if !self.in_type_annotation && self.regex_allowed {
-                    if !self.allow_jsx {
-                        // Let SWC distinguish a type assertion from generic syntax.
-                        return Err(());
+                if !self.in_type_annotation && self.at_class_header_depth() {
+                    self.in_type_annotation = true;
+                    self.type_annot_depth = self.current_depth();
+                    self.type_annot_mode = TypeAnnotMode::AngleOnly;
+                    self.type_annot_angle_depth = 1;
+                } else {
+                    if !self.in_type_annotation && self.regex_allowed {
+                        if !self.allow_jsx {
+                            // Let SWC distinguish a type assertion from generic syntax.
+                            return Err(());
+                        }
+                        if self.try_scan_jsx_open_tag()? {
+                            return Ok(());
+                        }
                     }
-                    if self.try_scan_jsx_open_tag()? {
-                        return Ok(());
+                    if self.in_type_annotation && self.current_depth() == self.type_annot_depth {
+                        self.type_annot_angle_depth += 1;
                     }
-                }
-                if self.in_type_annotation {
-                    self.type_annot_angle_depth += 1;
                 }
                 self.pos += 1;
                 self.prev_tok = TokKind::Lt;
@@ -1811,8 +1936,16 @@ impl<'a> FastScanner<'a> {
                 self.pending_ignore = false;
             }
             b'>' => {
-                if self.in_type_annotation && self.type_annot_angle_depth > 0 {
+                if self.in_type_annotation
+                    && self.current_depth() == self.type_annot_depth
+                    && self.type_annot_angle_depth > 0
+                {
                     self.type_annot_angle_depth -= 1;
+                    if self.type_annot_angle_depth == 0
+                        && self.type_annot_mode == TypeAnnotMode::AngleOnly
+                    {
+                        self.exit_type_annotation();
+                    }
                 }
                 self.pos += 1;
                 self.prev_tok = TokKind::Gt;
@@ -1848,24 +1981,24 @@ impl<'a> FastScanner<'a> {
                 self.pending_ignore = false;
             }
             b'{' => {
-                self.in_implements = false;
                 let kind = if self.in_type_annotation {
                     ScopeKind::TypeBody
-                } else if self.after_class_kw {
-                    self.after_class_kw = false;
+                } else if self.at_class_header_depth() && self.prev_word != b"extends" {
+                    self.class_headers.pop();
                     ScopeKind::ClassBody
                 } else if (self.scopes.last() == Some(&ScopeKind::JsxExpr)
                     && self.prev_tok == TokKind::LBrace)
                     || matches!(
-                    self.prev_tok,
-                    TokKind::Assign
-                        | TokKind::LParen
-                        | TokKind::LBracket
-                        | TokKind::Comma
-                        | TokKind::Colon
-                        | TokKind::Question
-                        | TokKind::OtherPunct
-                ) || matches!(self.prev_word, b"return" | b"default")
+                        self.prev_tok,
+                        TokKind::Assign
+                            | TokKind::LParen
+                            | TokKind::LBracket
+                            | TokKind::Comma
+                            | TokKind::Colon
+                            | TokKind::Question
+                            | TokKind::OtherPunct
+                    )
+                    || matches!(self.prev_word, b"return" | b"default" | b"extends")
                 {
                     ScopeKind::Object
                 } else {
@@ -1996,7 +2129,11 @@ impl<'a> FastScanner<'a> {
                     if is_return || is_var_or_param {
                         self.in_type_annotation = true;
                         self.type_annot_depth = self.current_depth();
-                        self.type_annot_is_return = is_return;
+                        self.type_annot_mode = if is_return {
+                            TypeAnnotMode::Return
+                        } else {
+                            TypeAnnotMode::Normal
+                        };
                         self.type_annot_angle_depth = 0;
                     }
                 }
@@ -2007,6 +2144,9 @@ impl<'a> FastScanner<'a> {
                 self.pending_ignore = false;
             }
             b';' => {
+                if !self.in_type_annotation && self.at_class_header_depth() {
+                    return Err(());
+                }
                 self.pos += 1;
                 self.prev_tok = TokKind::Semi;
                 self.prev_word = b"";
@@ -2666,6 +2806,145 @@ export function guard(x: unknown) {
                 assert_eq!(reqs, vec!["./limits", "./overflow"]);
             }
         }
+    }
+
+    #[test]
+    fn transform_keeps_runtime_imports_in_class_extends_factory_arguments() {
+        // Exact repro from issue #18: object literal with `:` passed to chained factory call in `extends`
+        let repro = r#"
+import { make } from './factory';
+import { Value } from './b';
+export class Result extends make()({ cause: Value }) {}
+"#;
+        let ScanOutcome::Deps(deps) = scan_dependencies(repro, "a.ts", true, false) else {
+            panic!("should not fallback");
+        };
+        let reqs: Vec<&str> = deps.iter().map(|d| d.request.as_ref()).collect();
+        assert_eq!(reqs, vec!["./factory", "./b"]);
+
+        // Real-world Schema.TaggedError / Schema.Union pattern with generic + chained factory + class field type
+        let effect_pattern = r#"
+import { Schema } from 'effect';
+import { ApexReportError } from './apexReportError';
+import { UnusedFieldType } from './unusedFieldType';
+
+export class FileOutputError extends Schema.TaggedError<FileOutputError>()(
+  'FileOutputError',
+  {
+    cause: Schema.Union(ApexReportError),
+    extra: Schema.optional(Schema.String),
+  },
+) {
+  detail?: UnusedFieldType;
+}
+"#;
+        let ScanOutcome::Deps(deps_effect) =
+            scan_dependencies(effect_pattern, "fileOutput.ts", true, false)
+        else {
+            panic!("should not fallback");
+        };
+        let reqs_effect: Vec<&str> = deps_effect.iter().map(|d| d.request.as_ref()).collect();
+        assert_eq!(reqs_effect, vec!["effect", "./apexReportError"]);
+
+        // Heritage with class type params, generic factory type args, runtime value args,
+        // `implements` (including inline object type arg), and typed class fields
+        let combined = r#"
+import { make } from './factory';
+import { BoundType } from './bound-type';
+import { TypeArgA } from './type-arg-a';
+import { TypeArgB } from './type-arg-b';
+import { InlineObjType } from './inline-obj-type';
+import { Value } from './value';
+import { ShorthandVal } from './shorthand';
+import { NestedVal } from './nested';
+import { IfaceA } from './iface-a';
+import { IfaceArg } from './iface-arg';
+import { IfaceB } from './iface-b';
+import { FieldType } from './field-type';
+import { BodyVal } from './body-val';
+
+export class Result<T extends BoundType>
+  extends make<TypeArgA, TypeArgB, { prop: InlineObjType }>()({
+    cause: Value,
+    ShorthandVal,
+    nested: { inner: NestedVal },
+  })
+  implements IfaceA<{ item: IfaceArg }>, IfaceB
+{
+  field: FieldType;
+  run() {
+    return BodyVal;
+  }
+}
+"#;
+        let ScanOutcome::Deps(deps_combined) =
+            scan_dependencies(combined, "combined.ts", true, false)
+        else {
+            panic!("should not fallback");
+        };
+        let reqs_combined: Vec<&str> = deps_combined.iter().map(|d| d.request.as_ref()).collect();
+        assert_eq!(
+            reqs_combined,
+            vec!["./factory", "./value", "./shorthand", "./nested", "./body-val"]
+        );
+
+        // `extends Base<TypeOnly>` keeps `Base` and strips `TypeOnly`
+        let generic_base = r#"
+import { Base } from './base';
+import { TypeOnly } from './type-only';
+import { SecondTypeOnly } from './second-type-only';
+export class Sub extends Base<TypeOnly, SecondTypeOnly> {}
+"#;
+        let ScanOutcome::Deps(deps_base) =
+            scan_dependencies(generic_base, "sub.ts", true, false)
+        else {
+            panic!("should not fallback");
+        };
+        let reqs_base: Vec<&str> = deps_base.iter().map(|d| d.request.as_ref()).collect();
+        assert_eq!(reqs_base, vec!["./base"]);
+
+        // Nested class expression inside `extends` + anonymous class expression
+        let nested_classes = r#"
+import { mixin } from './mixin';
+import { InnerFieldType } from './inner-type';
+import { OuterFieldType } from './outer-type';
+import { RuntimeVal } from './runtime-val';
+import { make } from './factory';
+import { ExprVal } from './expr-val';
+
+export class Outer extends mixin(class Inner {
+  innerProp: InnerFieldType;
+}) {
+  outerProp: OuterFieldType;
+  run() {
+    return RuntimeVal;
+  }
+}
+
+export const Anon = class extends make()({ cause: ExprVal }) {};
+"#;
+        let ScanOutcome::Deps(deps_nested) =
+            scan_dependencies(nested_classes, "nested.ts", true, false)
+        else {
+            panic!("should not fallback");
+        };
+        let reqs_nested: Vec<&str> = deps_nested.iter().map(|d| d.request.as_ref()).collect();
+        assert_eq!(reqs_nested, vec!["./mixin", "./runtime-val", "./factory", "./expr-val"]);
+
+        // Object property named `class` must not trigger class header tracking
+        let class_key = r#"
+import { Value } from './b';
+export const config = {
+  class: 'btn',
+  nested: { cause: Value },
+};
+"#;
+        let ScanOutcome::Deps(deps_key) = scan_dependencies(class_key, "obj.ts", true, false)
+        else {
+            panic!("should not fallback");
+        };
+        let reqs_key: Vec<&str> = deps_key.iter().map(|d| d.request.as_ref()).collect();
+        assert_eq!(reqs_key, vec!["./b"]);
     }
 
     #[test]

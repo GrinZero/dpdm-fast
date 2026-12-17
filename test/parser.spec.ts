@@ -262,7 +262,9 @@ describe('parser', () => {
       skipDynamicImports: false,
     });
     expect(
-      fullTree['index.ts']?.some((d) => d.kind === DependencyKind.DynamicImport),
+      fullTree['index.ts']?.some(
+        (d) => d.kind === DependencyKind.DynamicImport,
+      ),
     ).toBe(true);
     expect(fullTree['lazy.ts']).toBeDefined();
 
@@ -323,7 +325,9 @@ describe('parser', () => {
       'packages/shared/src/dep.ts',
       'packages/shared/src/index.ts',
     ]);
-    const starts = events.filter((e) => e.event === 'start').map((e) => e.target);
+    const starts = events
+      .filter((e) => e.event === 'start')
+      .map((e) => e.target);
     const ends = events.filter((e) => e.event === 'end').map((e) => e.target);
     expect(starts).toHaveLength(2);
     expect(ends).toHaveLength(2);
@@ -349,5 +353,52 @@ describe('parser', () => {
         tsconfig: 'non-existent-tsconfig.json',
       }),
     ).rejects.toThrow(/not a file/);
+  });
+
+  it('should keep runtime imports in class extends factory arguments under transform while stripping type-only heritage refs', async () => {
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'dpdm-class-heritage-'),
+    );
+    try {
+      fs.writeFileSync(
+        path.join(tmpDir, 'a.ts'),
+        [
+          "import { make } from './factory';",
+          "import { Value } from './b';",
+          "import { TypeArg } from './type-arg';",
+          "import { Iface } from './iface';",
+          'export class Result extends make<TypeArg>()({ cause: Value }) implements Iface {}',
+          '',
+        ].join('\n'),
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'b.ts'),
+        "import './a';\nexport class Value {}\n",
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'factory.ts'),
+        'export const make = <T>() => (_: object) => class {};\n',
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'type-arg.ts'),
+        'export type TypeArg = string;\n',
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'iface.ts'),
+        'export interface Iface {}\n',
+      );
+
+      const tree = await parseDependencyTree(['a.ts', 'b.ts'], {
+        cwd: tmpDir,
+        transform: true,
+      });
+
+      expect(tree['a.ts']?.map((d) => d.id)).toEqual(['factory.ts', 'b.ts']);
+      expect(tree['type-arg.ts']).toBeUndefined();
+      expect(tree['iface.ts']).toBeUndefined();
+      expect(parseCircular(tree)).toEqual([['a.ts', 'b.ts']]);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

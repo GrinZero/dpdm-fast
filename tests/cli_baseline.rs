@@ -322,3 +322,147 @@ fn transform_distinguishes_type_queries_from_runtime_imports() {
     assert_eq!(edges[0]["id"], "fixtures/ts-syntax/runtime.ts");
     assert_eq!(edges[0]["kind"], "DynamicImport");
 }
+
+#[test]
+fn transform_keeps_class_extends_factory_arg_edge_and_exits_1_on_cycle() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "dpdm_fast_issue_18_{}_{}",
+        std::process::id(),
+        id
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    fs::write(
+        dir.join("a.ts"),
+        "import { make } from './factory';\nimport { Value } from './b';\nexport class Result extends make()({ cause: Value }) {}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("b.ts"),
+        "import './a';\nexport class Value {}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("factory.ts"),
+        "export const make = () => (_: object) => class {};\n",
+    )
+    .unwrap();
+
+    let out_path = dir.join("out.json");
+    let output = run_dpdm(
+        &[
+            "-T",
+            "--no-warning",
+            "--no-tree",
+            "--no-progress",
+            "--exit-code",
+            "circular:1",
+            "-o",
+            out_path.to_str().unwrap(),
+            "a.ts",
+            "b.ts",
+        ],
+        &dir,
+    );
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "expected exit code 1 on cycle under -T\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let json: Value = serde_json::from_slice(&fs::read(&out_path).unwrap()).unwrap();
+    let a_edges = json["tree"]["a.ts"].as_array().expect("a.ts edges");
+    assert!(
+        a_edges
+            .iter()
+            .any(|dep| dep["id"] == "b.ts" && dep["request"] == "./b" && dep["kind"] == "StaticImport"),
+        "expected runtime edge a.ts -> b.ts, got: {json}"
+    );
+    assert!(
+        a_edges.iter().any(|dep| {
+            dep["id"] == "factory.ts"
+                && dep["request"] == "./factory"
+                && dep["kind"] == "StaticImport"
+        }),
+        "expected runtime edge a.ts -> factory.ts, got: {json}"
+    );
+
+    let circulars = json["circulars"].as_array().expect("circulars array");
+    assert_eq!(circulars.len(), 1, "expected 1 circular dependency: {json}");
+    let cycle: Vec<&str> = circulars[0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(cycle, vec!["a.ts", "b.ts"]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn transform_class_heritage_keeps_runtime_args_and_strips_type_only_refs() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "dpdm_fast_heritage_{}_{}",
+        std::process::id(),
+        id
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    fs::write(
+        dir.join("entry.ts"),
+        r#"import { make } from './factory';
+import { Value } from './value';
+import { TypeArg } from './type-arg';
+import { Iface } from './iface';
+import { FieldType } from './field-type';
+
+export class Result extends make<TypeArg>()({ cause: Value }) implements Iface {
+  detail?: FieldType;
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("factory.ts"),
+        "export const make = <T>() => (_: object) => class {};\n",
+    )
+    .unwrap();
+    fs::write(dir.join("value.ts"), "export class Value {}\n").unwrap();
+    fs::write(dir.join("type-arg.ts"), "export type TypeArg = string;\n").unwrap();
+    fs::write(dir.join("iface.ts"), "export interface Iface {}\n").unwrap();
+    fs::write(dir.join("field-type.ts"), "export type FieldType = number;\n").unwrap();
+
+    let out_path = dir.join("out.json");
+    let output = run_dpdm(
+        &[
+            "-T",
+            "--no-warning",
+            "--no-tree",
+            "--no-circular",
+            "--no-progress",
+            "-o",
+            out_path.to_str().unwrap(),
+            "entry.ts",
+        ],
+        &dir,
+    );
+    assert!(output.status.success(), "{:?}", output);
+
+    let json: Value = serde_json::from_slice(&fs::read(&out_path).unwrap()).unwrap();
+    let edges = json["tree"]["entry.ts"].as_array().expect("entry.ts edges");
+    let ids: Vec<&str> = edges.iter().filter_map(|d| d["id"].as_str()).collect();
+    assert_eq!(ids, vec!["factory.ts", "value.ts"], "got: {json}");
+    assert!(json["tree"].get("type-arg.ts").is_none());
+    assert!(json["tree"].get("iface.ts").is_none());
+    assert!(json["tree"].get("field-type.ts").is_none());
+
+    let _ = fs::remove_dir_all(&dir);
+}
