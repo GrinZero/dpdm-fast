@@ -189,6 +189,62 @@ export class Sub extends Base implements Iface {
 "#,
         ),
         (
+            "class_extends_factory_object_arg_issue_18",
+            "heritage_repro.ts",
+            r#"
+import { make } from './factory';
+import { Value } from './b';
+export class Result extends make()({ cause: Value }) {}
+"#,
+        ),
+        (
+            "class_extends_generics_chained_factory_and_implements",
+            "heritage_complex.ts",
+            r#"
+import { make } from './factory';
+import { BoundType } from './bound-type';
+import { TypeOnlyA } from './type-a';
+import { TypeOnlyB } from './type-b';
+import { Value } from './value';
+import { Iface } from './iface';
+import { IfaceArg } from './iface-arg';
+import { FieldType } from './field-type';
+export class Result<T extends BoundType>
+  extends make<TypeOnlyA, { x: TypeOnlyB }>()({ cause: Value })
+  implements Iface<{ y: IfaceArg }>
+{
+  field?: FieldType;
+}
+"#,
+        ),
+        (
+            "class_extends_nested_class_and_class_key_and_fn_expr",
+            "heritage_misc.ts",
+            r#"
+import { mixin } from './mixin';
+import { InnerType } from './inner-type';
+import { OuterType } from './outer-type';
+import { RuntimeVal } from './runtime-val';
+import { ObjVal } from './obj-val';
+export class Outer extends mixin(class Inner { a: InnerType }) {
+  b: OuterType;
+  run() { return RuntimeVal; }
+}
+export const cfg = { class: 'btn', nested: { cause: ObjVal } };
+"#,
+        ),
+        (
+            "class_extends_unparenthesized_function_expr",
+            "heritage_fn.ts",
+            r#"
+import { Base } from './base';
+import { FieldType } from './field-type';
+export class Sub extends function () { return Base; }() {
+  field: FieldType;
+}
+"#,
+        ),
+        (
             "as_satisfies_typeof_and_local_reexport",
             "exprs.ts",
             r#"
