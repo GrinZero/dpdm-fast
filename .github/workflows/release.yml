@@ -134,7 +134,7 @@ jobs:
       - name: Cache macOS SDK (for Linux -> macOS ld64.lld cross-linking)
         if: matrix.use_macos_lld
         id: cache-macos-sdk
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/macos-sdk/MacOSX14.5.sdk
           key: macos-sdk-14.5-v1
