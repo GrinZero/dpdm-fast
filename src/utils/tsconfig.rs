@@ -252,8 +252,17 @@ fn segment_matches(pat: &str, text: &str, is_include: bool) -> bool {
         if is_common_package_folder(text) {
             return false;
         }
-        if (pat.starts_with('*') || pat.starts_with('?')) && text.starts_with('.') {
-            return false;
+        // Matches TypeScript's `getSubPatternFromSpec`:
+        // - Leading `?` compiles to `[^./]` (never matches leading `.`).
+        // - Leading `*` compiles to `(?:[^./][^/]*)?`, so when `text` starts with `.`
+        //   the leading `*` can only match empty string and `pat[1..]` must match `text`.
+        if text.starts_with('.') {
+            if pat.starts_with('?') {
+                return false;
+            }
+            if let Some(suffix) = pat.strip_prefix('*') {
+                return glob_match_segment(suffix, text);
+            }
         }
     }
     glob_match_segment(pat, text)
@@ -3940,6 +3949,99 @@ mod tests {
         };
         assert!(!excl_star_hidden.owns_file(&c.join("src").join("tests").join(".fixtures").join("a.ts")));
         assert!(!excl_star_hidden.may_own_dir(&c.join("src").join("tests").join(".fixtures")));
+
+        //    - Leading `*` compiles to `(?:[^./][^/]*)?` in TypeScript, so it can match empty
+        //      before a literal dot suffix (e.g. `*.config.ts` matches `.config.ts` but not
+        //      `.foo.config.ts`; `*.ts` matches `.ts` but not `.hidden.ts`; `**.config.ts` and
+        //      `*.*` match dot-prefixed entries via the second wildcard; `?.config.ts`, `?*`, and
+        //      bare `*` reject dot-prefixed entries).
+        let star_config = RootDirGroup {
+            dirs: vec![c.join("src")],
+            project_dir: c.clone(),
+            files: None,
+            include: Some(vec![c.join("src").join("*.config.ts")]),
+            exclude: None,
+        };
+        assert!(star_config.owns_file(&c.join("src").join(".config.ts")));
+        assert!(star_config.owns_file(&c.join("src").join("a.config.ts")));
+        assert!(!star_config.owns_file(&c.join("src").join(".foo.config.ts")));
+
+        let double_star_config = RootDirGroup {
+            dirs: vec![c.join("src")],
+            project_dir: c.clone(),
+            files: None,
+            include: Some(vec![c.join("src").join("**.config.ts")]),
+            exclude: None,
+        };
+        assert!(double_star_config.owns_file(&c.join("src").join(".config.ts")));
+        assert!(double_star_config.owns_file(&c.join("src").join(".foo.config.ts")));
+        assert!(double_star_config.owns_file(&c.join("src").join("a.config.ts")));
+
+        let star_q_config = RootDirGroup {
+            dirs: vec![c.join("src")],
+            project_dir: c.clone(),
+            files: None,
+            include: Some(vec![c.join("src").join("*?.config.ts")]),
+            exclude: None,
+        };
+        assert!(!star_q_config.owns_file(&c.join("src").join(".config.ts")));
+        assert!(!star_q_config.owns_file(&c.join("src").join(".foo.config.ts")));
+        assert!(star_q_config.owns_file(&c.join("src").join("..config.ts")));
+        assert!(star_q_config.owns_file(&c.join("src").join("a.config.ts")));
+
+        let star_dot_star = RootDirGroup {
+            dirs: vec![c.join("src")],
+            project_dir: c.clone(),
+            files: None,
+            include: Some(vec![c.join("src").join("*.*")]),
+            exclude: None,
+        };
+        assert!(star_dot_star.owns_file(&c.join("src").join(".config.ts")));
+        assert!(star_dot_star.owns_file(&c.join("src").join(".foo.ts")));
+        assert!(star_dot_star.owns_file(&c.join("src").join("a.ts")));
+
+        let star_ts = RootDirGroup {
+            dirs: vec![c.join("src")],
+            project_dir: c.clone(),
+            files: None,
+            include: Some(vec![c.join("src").join("*.ts")]),
+            exclude: None,
+        };
+        assert!(star_ts.owns_file(&c.join("src").join(".ts")));
+        assert!(!star_ts.owns_file(&c.join("src").join(".hidden.ts")));
+        assert!(star_ts.owns_file(&c.join("src").join("a.ts")));
+
+        let q_config = RootDirGroup {
+            dirs: vec![c.join("src")],
+            project_dir: c.clone(),
+            files: None,
+            include: Some(vec![c.join("src").join("?.config.ts")]),
+            exclude: None,
+        };
+        assert!(!q_config.owns_file(&c.join("src").join(".config.ts")));
+        assert!(q_config.owns_file(&c.join("src").join("a.config.ts")));
+
+        let q_star = RootDirGroup {
+            dirs: vec![c.join("src")],
+            project_dir: c.clone(),
+            files: None,
+            include: Some(vec![c.join("src").join("?*")]),
+            exclude: None,
+        };
+        assert!(!q_star.owns_file(&c.join("src").join(".foo")));
+        assert!(q_star.owns_file(&c.join("src").join("a.ts")));
+        assert!(!inc_star.owns_file(&c.join("src").join(".config.ts")));
+        assert!(!inc_star.owns_file(&c.join("src").join(".ts")));
+
+        let trailing_double_star = RootDirGroup {
+            dirs: vec![c.join("src")],
+            project_dir: c.clone(),
+            files: None,
+            include: Some(vec![c.join("src").join("**")]),
+            exclude: None,
+        };
+        assert!(!trailing_double_star.owns_file(&c.join("src").join(".config.ts")));
+        assert!(!trailing_double_star.owns_file(&c.join("src").join("a.ts")));
 
         //    - Explicitly named `node_modules` segment in `include` IS matched (matching tsc).
         let explicit_nm = RootDirGroup {
