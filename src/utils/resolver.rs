@@ -500,7 +500,7 @@ impl FastResolver {
                             return Some(resolved);
                         }
                         if let Some(project) = &dir_ctx.ts_project {
-                            if !project.root_dirs.is_empty() {
+                            if !project.root_dir_groups.is_empty() {
                                 let candidate = fast_join_path(&dir_ctx.dir, request);
                                 if let Some(resolved) = self.resolve_via_root_dirs(
                                     project,
@@ -524,7 +524,7 @@ impl FastResolver {
                 return Some(resolved);
             }
             if let Some(project) = &dir_ctx.ts_project {
-                if !project.root_dirs.is_empty() {
+                if !project.root_dir_groups.is_empty() {
                     return self.resolve_via_root_dirs(
                         project,
                         &dir_ctx.dir,
@@ -644,7 +644,7 @@ pub async fn simple_resolver(
         if let Some(ts_resolver) = tsconfig_resolver {
             let ctx_path = Path::new(context);
             if let Some(project) = ts_resolver.resolve_project_arc(ctx_path) {
-                if !project.root_dirs.is_empty() {
+                if !project.root_dir_groups.is_empty() {
                     let canonical_ctx = crate::utils::path::canonicalize_clean(ctx_path)
                         .unwrap_or_else(|_| ctx_path.to_path_buf());
                     let candidate = fast_join_path(&canonical_ctx, request);

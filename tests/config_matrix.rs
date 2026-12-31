@@ -1358,6 +1358,138 @@ fn empty_baseurl_and_bare_drive_prefix_do_not_break_or_panic() {
 }
 
 #[test]
+fn same_dir_referenced_projects_isolate_rootdirs_groups_on_duplicate_filenames() {
+    let dir = temp_dir("isolated_sibling_rootdirs");
+
+    write_file(
+        &dir,
+        "tsconfig.json",
+        r#"{
+  "files": [],
+  "references": [
+    { "path": "./tsconfig.app.json" },
+    { "path": "./tsconfig.test.json" }
+  ]
+}"#,
+    );
+    write_file(
+        &dir,
+        "tsconfig.app.json",
+        r#"{ "compilerOptions": { "rootDirs": ["src", "gen-app"] } }"#,
+    );
+    write_file(
+        &dir,
+        "tsconfig.test.json",
+        r#"{ "compilerOptions": { "rootDirs": ["tests", "gen-test"] } }"#,
+    );
+    write_file(
+        &dir,
+        "src/a.ts",
+        "import { f } from './fixture'; export const a = f;\n",
+    );
+    write_file(
+        &dir,
+        "tests/a.ts",
+        "import { f } from './fixture'; export const t = f;\n",
+    );
+    write_file(
+        &dir,
+        "gen-app/fixture.ts",
+        "export const f = 'app';\n",
+    );
+    write_file(
+        &dir,
+        "gen-test/fixture.ts",
+        "import './a'; export const f = 'test';\n",
+    );
+
+    let out_file = dir.join("out.json");
+    let out = run_dpdm(
+        &[
+            "--tsconfig",
+            "tsconfig.json",
+            "--no-progress",
+            "--exit-code",
+            "circular:1",
+            "-o",
+            out_file.to_str().unwrap(),
+            "src/a.ts",
+            "tests/a.ts",
+        ],
+        &dir,
+    );
+    assert_eq!(out.status.code(), Some(1));
+
+    let json: Value = serde_json::from_str(&fs::read_to_string(&out_file).unwrap()).unwrap();
+    assert_eq!(
+        json["tree"]["src/a.ts"][0]["id"].as_str(),
+        Some("gen-app/fixture.ts")
+    );
+    assert_eq!(
+        json["tree"]["tests/a.ts"][0]["id"].as_str(),
+        Some("gen-test/fixture.ts")
+    );
+    assert_eq!(
+        json["circulars"],
+        serde_json::json!([["gen-test/fixture.ts", "tests/a.ts"]])
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_leaf_tsconfig_detects_cycle_in_entry_dir_cli() {
+    use std::os::unix::fs::symlink;
+
+    let dir = temp_dir("symlink_leaf_tsconfig_cli");
+    write_file(
+        &dir,
+        "configs/shared.json",
+        r#"{"compilerOptions":{"paths":{"@local/*":["${configDir}/src/*"]}}}"#,
+    );
+    write_file(
+        &dir,
+        "configs/src/b.ts",
+        "export const b = 'wrong target dir';\n",
+    );
+    write_file(
+        &dir,
+        "app/src/a.ts",
+        "import { b } from '@local/b'; export const a = b;\n",
+    );
+    write_file(&dir, "app/src/b.ts", "import './a'; export const b = 1;\n");
+    symlink("../configs/shared.json", dir.join("app/tsconfig.json")).unwrap();
+
+    let out_file = dir.join("out.json");
+    let out = run_dpdm(
+        &[
+            "--tsconfig",
+            "app/tsconfig.json",
+            "--no-progress",
+            "--exit-code",
+            "circular:1",
+            "-o",
+            out_file.to_str().unwrap(),
+            "app/src/a.ts",
+        ],
+        &dir,
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let json: Value = serde_json::from_str(&fs::read_to_string(&out_file).unwrap()).unwrap();
+    assert_eq!(
+        json["tree"]["app/src/a.ts"][0]["id"].as_str(),
+        Some("app/src/b.ts")
+    );
+    assert_eq!(
+        json["circulars"],
+        serde_json::json!([["app/src/a.ts", "app/src/b.ts"]])
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn rootdirs_trailing_sep_boundary_and_configdir_template_normalization_cli() {
     let dir = temp_dir("rootdirs_sep_and_template_norm_cli");
 

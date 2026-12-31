@@ -36,6 +36,23 @@ pub fn canonicalize_clean(path: &Path) -> std::io::Result<PathBuf> {
     std::fs::canonicalize(path).map(strip_windows_verbatim)
 }
 
+/// Canonicalize the parent directory while preserving the leaf filename itself.
+/// Used for `tsconfig.json` entry paths so symlinked leaf configs keep their lexical
+/// directory for `${configDir}` (matching TypeScript) while resolving ancestor symlinks
+/// such as `/tmp` -> `/private/tmp`.
+#[inline]
+pub fn canonicalize_parent_preserve_leaf(path: &Path) -> PathBuf {
+    let joined = join_paths(&[path]);
+    if let (Some(parent), Some(file_name)) = (joined.parent(), joined.file_name()) {
+        if !parent.as_os_str().is_empty() {
+            let canonical_parent =
+                canonicalize_clean(parent).unwrap_or_else(|_| parent.to_path_buf());
+            return canonical_parent.join(file_name);
+        }
+    }
+    canonicalize_clean(&joined).unwrap_or(joined)
+}
+
 /// Fast lexical join of a normalized absolute Unix/slash path `base` and a relative/absolute `rel`.
 /// Falls back to `join_paths` for Windows prefixes or unusual paths.
 pub fn fast_join_path(base: &Path, rel: &str) -> PathBuf {
