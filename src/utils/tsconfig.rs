@@ -161,6 +161,258 @@ struct RawPathsTable {
     origin_dir: PathBuf,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootDirGroup {
+    pub dirs: Vec<PathBuf>,
+    pub project_dir: PathBuf,
+    pub files: Option<Vec<PathBuf>>,
+    pub include: Option<Vec<PathBuf>>,
+    pub exclude: Option<Vec<PathBuf>>,
+}
+
+#[inline]
+fn path_seg_eq(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+fn split_normalized_path_segs(path: &Path) -> Vec<String> {
+    let raw = crate::utils::path::normalize_slashes(&path.to_string_lossy());
+    let trimmed = trim_trailing_slash(&raw);
+    trimmed
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .map(String::from)
+        .collect()
+}
+
+fn glob_match_segment(pat: &str, text: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+
+    while ti < t.len() {
+        if pi < p.len()
+            && (p[pi] == '?'
+                || (if cfg!(windows) {
+                    p[pi].eq_ignore_ascii_case(&t[ti])
+                } else {
+                    p[pi] == t[ti]
+                }))
+        {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn glob_match_segments(pat_segs: &[String], path_segs: &[String]) -> bool {
+    let (mut pi, mut si) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_si: usize = 0;
+
+    while si < path_segs.len() {
+        if pi < pat_segs.len() && pat_segs[pi] == "**" {
+            star_pi = Some(pi);
+            star_si = si;
+            pi += 1;
+        } else if pi < pat_segs.len() && glob_match_segment(&pat_segs[pi], &path_segs[si]) {
+            pi += 1;
+            si += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_si += 1;
+            si = star_si;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < pat_segs.len() && pat_segs[pi] == "**" {
+        pi += 1;
+    }
+    pi == pat_segs.len()
+}
+
+fn pattern_has_wildcard(pat_segs: &[String]) -> bool {
+    pat_segs
+        .iter()
+        .any(|s| s.as_bytes().contains(&b'*') || s.as_bytes().contains(&b'?'))
+}
+
+fn tsconfig_pattern_matches_file(pattern: &Path, file_segs: &[String]) -> bool {
+    let pat_segs = split_normalized_path_segs(pattern);
+    if pat_segs.is_empty() {
+        return false;
+    }
+    if pattern_has_wildcard(&pat_segs) {
+        glob_match_segments(&pat_segs, file_segs)
+    } else {
+        file_segs.len() >= pat_segs.len()
+            && pat_segs
+                .iter()
+                .zip(file_segs.iter())
+                .all(|(p, f)| path_seg_eq(p, f))
+    }
+}
+
+fn tsconfig_pattern_may_match_dir(pattern: &Path, dir_segs: &[String], is_exclude: bool) -> bool {
+    let pat_segs = split_normalized_path_segs(pattern);
+    if pat_segs.is_empty() {
+        return false;
+    }
+    if !pattern_has_wildcard(&pat_segs) {
+        if dir_segs.len() >= pat_segs.len()
+            && pat_segs
+                .iter()
+                .zip(dir_segs.iter())
+                .all(|(p, d)| path_seg_eq(p, d))
+        {
+            return true;
+        }
+        // For `include`, a literal file pattern `<dir>/a.ts` can match files in `<dir>`.
+        // For `exclude`, excluding a single file inside `<dir>` does not exclude the whole directory.
+        if !is_exclude
+            && pat_segs.len() == dir_segs.len() + 1
+            && pat_segs[..dir_segs.len()]
+                .iter()
+                .zip(dir_segs.iter())
+                .all(|(p, d)| path_seg_eq(p, d))
+        {
+            return true;
+        }
+        return false;
+    }
+    if is_exclude {
+        // Only treat a wildcard exclude as excluding the entire directory when it matches every
+        // file inside the directory (e.g. `**/dist/**` or `dir/*` or `dir/**/*`).
+        let last = pat_segs.last().map(String::as_str).unwrap_or("");
+        if last == "**" {
+            return glob_match_segments(&pat_segs, dir_segs);
+        }
+        if last == "*" {
+            return glob_match_segments(&pat_segs[..pat_segs.len() - 1], dir_segs);
+        }
+        return false;
+    }
+    if pat_segs.last().map(String::as_str) == Some("**") {
+        glob_match_segments(&pat_segs, dir_segs)
+    } else {
+        glob_match_segments(&pat_segs[..pat_segs.len() - 1], dir_segs)
+    }
+}
+
+impl RootDirGroup {
+    #[inline]
+    pub fn has_explicit_scope(&self) -> bool {
+        self.files.is_some() || self.include.is_some() || self.exclude.is_some()
+    }
+
+    pub fn owns_file(&self, file_path: &Path) -> bool {
+        let file_segs = split_normalized_path_segs(file_path);
+        if let Some(ref files) = self.files {
+            if files.iter().any(|f| {
+                let f_segs = split_normalized_path_segs(f);
+                f_segs.len() == file_segs.len()
+                    && f_segs
+                        .iter()
+                        .zip(file_segs.iter())
+                        .all(|(a, b)| path_seg_eq(a, b))
+            }) {
+                return true;
+            }
+        }
+
+        let included = match self.include {
+            Some(ref inc) => inc
+                .iter()
+                .any(|pat| tsconfig_pattern_matches_file(pat, &file_segs)),
+            None => {
+                if self.files.is_some() {
+                    false
+                } else {
+                    tsconfig_pattern_matches_file(&self.project_dir, &file_segs)
+                }
+            }
+        };
+        if !included {
+            return false;
+        }
+        if let Some(ref excl) = self.exclude {
+            if excl
+                .iter()
+                .any(|pat| tsconfig_pattern_matches_file(pat, &file_segs))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn may_own_dir(&self, dir_path: &Path) -> bool {
+        let dir_segs = split_normalized_path_segs(dir_path);
+        if let Some(ref files) = self.files {
+            if files.iter().any(|f| {
+                f.parent().is_some_and(|p| {
+                    let p_segs = split_normalized_path_segs(p);
+                    p_segs.len() == dir_segs.len()
+                        && p_segs
+                            .iter()
+                            .zip(dir_segs.iter())
+                            .all(|(a, b)| path_seg_eq(a, b))
+                })
+            }) {
+                return true;
+            }
+        }
+
+        let included = match self.include {
+            Some(ref inc) => inc
+                .iter()
+                .any(|pat| tsconfig_pattern_may_match_dir(pat, &dir_segs, false)),
+            None => {
+                if self.files.is_some() {
+                    false
+                } else {
+                    tsconfig_pattern_may_match_dir(&self.project_dir, &dir_segs, false)
+                }
+            }
+        };
+        if !included {
+            return false;
+        }
+        if let Some(ref excl) = self.exclude {
+            if excl
+                .iter()
+                .any(|pat| tsconfig_pattern_may_match_dir(pat, &dir_segs, true))
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 #[derive(Clone)]
 pub struct TsConfigProject {
     pub dir: PathBuf,
@@ -170,8 +422,9 @@ pub struct TsConfigProject {
     pub compiled_paths: Vec<(CompiledAliasPattern, Vec<CompiledAliasTarget>)>,
     pub alias_root_path: PathBuf,
     pub root_dirs: Vec<PathBuf>,
-    /// Per-project `rootDirs` groups so merged same-dir referenced projects do not cross-fallback.
-    pub root_dir_groups: Vec<Vec<PathBuf>>,
+    /// Per-project `rootDirs` groups with each referenced project's file scope so merged
+    /// same-dir referenced projects isolate `rootDirs` even when sharing a source root.
+    pub root_dir_groups: Vec<RootDirGroup>,
     pub out_dir: Option<PathBuf>,
     pub declaration_dir: Option<PathBuf>,
     pub out_file: Option<PathBuf>,
@@ -202,7 +455,7 @@ impl std::fmt::Debug for TsConfigProject {
 #[derive(Clone, Default)]
 struct ProjectExtraFields {
     root_dirs: Vec<PathBuf>,
-    root_dir_groups: Vec<Vec<PathBuf>>,
+    root_dir_groups: Vec<RootDirGroup>,
     out_dir: Option<PathBuf>,
     declaration_dir: Option<PathBuf>,
     out_file: Option<PathBuf>,
@@ -279,7 +532,13 @@ impl TsConfigProject {
         let root_dir_groups = if !extra.root_dir_groups.is_empty() {
             extra.root_dir_groups
         } else if !extra.root_dirs.is_empty() {
-            vec![extra.root_dirs.clone()]
+            vec![RootDirGroup {
+                dirs: extra.root_dirs.clone(),
+                project_dir: dir.clone(),
+                files: extra.files.clone(),
+                include: extra.include.clone(),
+                exclude: extra.exclude.clone(),
+            }]
         } else {
             Vec::new()
         };
@@ -333,48 +592,147 @@ impl TsConfigProject {
         best.map(|(idx, _, suffix)| (idx, suffix))
     }
 
-    /// Build fallback candidate paths within the single matched project's `rootDirs` group.
+    /// Returns true when merged same-dir referenced projects carry distinct file scopes,
+    /// meaning two files in the same directory may belong to different `rootDirs` groups.
+    #[inline]
+    pub fn has_file_scoped_root_dirs(&self) -> bool {
+        self.root_dir_groups.len() > 1
+            && self
+                .root_dir_groups
+                .iter()
+                .any(|g| g.has_explicit_scope())
+    }
+
+    /// Build fallback candidate paths within the owning project's `rootDirs` group.
     pub fn root_dir_candidates(&self, candidate: &Path, request_trailing_sep: bool) -> Vec<String> {
-        let mut best: Option<(usize, usize, usize, &Path)> = None;
-        for (group_idx, group) in self.root_dir_groups.iter().enumerate() {
-            for (idx, root_dir) in group.iter().enumerate() {
+        self.root_dir_candidates_for_importer(None, None, candidate, request_trailing_sep)
+    }
+
+    /// Build fallback candidate paths using the importing file (or directory) to select the
+    /// owning referenced project's `rootDirs` group before matching the longest prefix inside it.
+    pub fn root_dir_candidates_for_importer(
+        &self,
+        importer_file: Option<&Path>,
+        importer_dir: Option<&Path>,
+        candidate: &Path,
+        request_trailing_sep: bool,
+    ) -> Vec<String> {
+        if self.root_dir_groups.is_empty() {
+            return Vec::new();
+        }
+
+        let active_indices: Vec<usize> = if self.root_dir_groups.len() == 1 {
+            vec![0]
+        } else if let Some(file) = importer_file {
+            let explicit: Vec<usize> = self
+                .root_dir_groups
+                .iter()
+                .enumerate()
+                .filter(|(_, g)| g.has_explicit_scope() && g.owns_file(file))
+                .map(|(i, _)| i)
+                .collect();
+            if !explicit.is_empty() {
+                explicit
+            } else {
+                let owners: Vec<usize> = self
+                    .root_dir_groups
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, g)| g.owns_file(file))
+                    .map(|(i, _)| i)
+                    .collect();
+                if !owners.is_empty() {
+                    owners
+                } else {
+                    (0..self.root_dir_groups.len()).collect()
+                }
+            }
+        } else if let Some(dir) = importer_dir {
+            let explicit: Vec<usize> = self
+                .root_dir_groups
+                .iter()
+                .enumerate()
+                .filter(|(_, g)| g.has_explicit_scope() && g.may_own_dir(dir))
+                .map(|(i, _)| i)
+                .collect();
+            if !explicit.is_empty() {
+                explicit
+            } else {
+                let owners: Vec<usize> = self
+                    .root_dir_groups
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, g)| g.may_own_dir(dir))
+                    .map(|(i, _)| i)
+                    .collect();
+                if !owners.is_empty() {
+                    owners
+                } else {
+                    (0..self.root_dir_groups.len()).collect()
+                }
+            }
+        } else {
+            (0..self.root_dir_groups.len()).collect()
+        };
+
+        let mut best_len: usize = 0;
+        let mut best_matches: Vec<(usize, usize, &Path)> = Vec::new();
+        for group_idx in active_indices {
+            let group = &self.root_dir_groups[group_idx];
+            let mut group_best: Option<(usize, usize, &Path)> = None;
+            for (idx, root_dir) in group.dirs.iter().enumerate() {
                 if let Ok(suffix) = candidate.strip_prefix(root_dir) {
                     if suffix.as_os_str().is_empty() && !request_trailing_sep {
                         continue;
                     }
                     let len = root_dir.as_os_str().len();
-                    if best.map_or(true, |(_, _, best_len, _)| len > best_len) {
-                        best = Some((group_idx, idx, len, suffix));
+                    if group_best.map_or(true, |(_, bl, _)| len > bl) {
+                        group_best = Some((idx, len, suffix));
                     }
                 }
             }
-        }
-        let Some((group_idx, matched_idx, _, suffix)) = best else {
-            return Vec::new();
-        };
-        let group = &self.root_dir_groups[group_idx];
-        let suffix_empty = suffix.as_os_str().is_empty();
-        let mut out = Vec::with_capacity(group.len().saturating_sub(1));
-        for (idx, root_dir) in group.iter().enumerate() {
-            if idx == matched_idx {
-                continue;
+            if let Some((idx, len, suffix)) = group_best {
+                if best_matches.is_empty() || len > best_len {
+                    best_len = len;
+                    best_matches.clear();
+                    best_matches.push((group_idx, idx, suffix));
+                } else if len == best_len {
+                    best_matches.push((group_idx, idx, suffix));
+                }
             }
-            if suffix_empty {
-                let mut s = root_dir.to_string_lossy().into_owned();
-                if !s.ends_with('/') && !(cfg!(windows) && s.ends_with('\\')) {
-                    s.push('/');
+        }
+        if best_matches.is_empty() {
+            return Vec::new();
+        }
+
+        let mut out = Vec::new();
+        for (group_idx, matched_idx, suffix) in best_matches {
+            let group = &self.root_dir_groups[group_idx];
+            let suffix_empty = suffix.as_os_str().is_empty();
+            for (idx, root_dir) in group.dirs.iter().enumerate() {
+                if idx == matched_idx {
+                    continue;
                 }
-                out.push(s);
-            } else {
-                let alt = root_dir.join(suffix);
-                let mut s = alt.to_string_lossy().into_owned();
-                if request_trailing_sep
-                    && !s.ends_with('/')
-                    && !(cfg!(windows) && s.ends_with('\\'))
-                {
-                    s.push('/');
+                let alt_str = if suffix_empty {
+                    let mut s = root_dir.to_string_lossy().into_owned();
+                    if !s.ends_with('/') && !(cfg!(windows) && s.ends_with('\\')) {
+                        s.push('/');
+                    }
+                    s
+                } else {
+                    let alt = root_dir.join(suffix);
+                    let mut s = alt.to_string_lossy().into_owned();
+                    if request_trailing_sep
+                        && !s.ends_with('/')
+                        && !(cfg!(windows) && s.ends_with('\\'))
+                    {
+                        s.push('/');
+                    }
+                    s
+                };
+                if !out.contains(&alt_str) {
+                    out.push(alt_str);
                 }
-                out.push(s);
             }
         }
         out
@@ -398,6 +756,8 @@ impl TsConfigProject {
 
 pub struct TsConfigResolver {
     explicit_tsconfig: Option<PathBuf>,
+    fallback_ts_search_dir: Option<PathBuf>,
+    ts_version_override: Option<(u32, u32, u32)>,
     fs_cache: Arc<FsCache>,
     project_cache: DashMap<PathBuf, Arc<Vec<Arc<TsConfigProject>>>, FxBuildHasher>,
     nearest_cache: DashMap<PathBuf, Option<PathBuf>, FxBuildHasher>,
@@ -414,6 +774,7 @@ impl std::fmt::Debug for TsConfigResolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TsConfigResolver")
             .field("explicit_tsconfig", &self.explicit_tsconfig)
+            .field("ts_version_override", &self.ts_version_override)
             .finish()
     }
 }
@@ -424,10 +785,20 @@ impl TsConfigResolver {
     }
 
     pub fn with_fs_cache(explicit_tsconfig: Option<PathBuf>, fs_cache: Arc<FsCache>) -> Self {
+        Self::with_fs_cache_and_cwd(explicit_tsconfig, fs_cache, None)
+    }
+
+    pub fn with_fs_cache_and_cwd(
+        explicit_tsconfig: Option<PathBuf>,
+        fs_cache: Arc<FsCache>,
+        fallback_ts_search_dir: Option<PathBuf>,
+    ) -> Self {
         let resolved_explicit =
             explicit_tsconfig.map(|p| canonicalize_entry_path(&p, Some(&fs_cache)));
         let resolver = Self {
             explicit_tsconfig: resolved_explicit.clone(),
+            fallback_ts_search_dir,
+            ts_version_override: None,
             fs_cache,
             project_cache: DashMap::with_hasher(FxBuildHasher),
             nearest_cache: DashMap::with_hasher(FxBuildHasher),
@@ -437,6 +808,18 @@ impl TsConfigResolver {
             let _ = resolver.get_or_load_projects(ts_path);
         }
         resolver
+    }
+
+    /// Explicitly override the TypeScript version used when evaluating `types@<range>`
+    /// package export conditions during `extends` resolution.
+    pub fn with_ts_version(mut self, version: (u32, u32, u32)) -> Self {
+        self.ts_version_override = Some(version);
+        self.project_cache.clear();
+        self.context_project_cache.clear();
+        if let Some(ref ts_path) = self.explicit_tsconfig {
+            let _ = self.get_or_load_projects(ts_path);
+        }
+        self
     }
 
     #[inline]
@@ -504,7 +887,7 @@ impl TsConfigResolver {
                             }
                         }
                         for group in &proj.root_dir_groups {
-                            if !group.is_empty() && !merged_root_dir_groups.contains(group) {
+                            if !group.dirs.is_empty() && !merged_root_dir_groups.contains(group) {
                                 merged_root_dir_groups.push(group.clone());
                             }
                         }
@@ -512,7 +895,10 @@ impl TsConfigResolver {
                     let primary_root_dirs = if !anchor.root_dirs.is_empty() {
                         anchor.root_dirs.clone()
                     } else {
-                        merged_root_dir_groups.first().cloned().unwrap_or_default()
+                        merged_root_dir_groups
+                            .first()
+                            .map(|g| g.dirs.clone())
+                            .unwrap_or_default()
                     };
                     if merged_paths.len() == anchor.paths.len()
                         && merged_root_dir_groups.len() == anchor.root_dir_groups.len()
@@ -582,10 +968,15 @@ impl TsConfigResolver {
             return Arc::clone(entry.value());
         }
         let loaded = Arc::new(
-            load_tsconfig_projects_with_cache(canonical_tsconfig, Some(&self.fs_cache))
-                .into_iter()
-                .map(Arc::new)
-                .collect(),
+            load_tsconfig_projects_with_options(
+                canonical_tsconfig,
+                Some(&self.fs_cache),
+                self.ts_version_override,
+                self.fallback_ts_search_dir.as_deref(),
+            )
+            .into_iter()
+            .map(Arc::new)
+            .collect(),
         );
         self.project_cache
             .insert(canonical_tsconfig.to_path_buf(), Arc::clone(&loaded));
@@ -948,7 +1339,10 @@ fn probe_config_candidate(candidate: PathBuf, fs_cache: Option<&FsCache>) -> Opt
     None
 }
 
-const ASSUMED_TS_VERSION: (u32, u32, u32) = (5, 9, 0);
+type TsVersion = (u32, u32, u32);
+type ParsedProjectCache = FxHashMap<(PathBuf, TsVersion), Option<RawParsedProject>>;
+
+const DEFAULT_TS_VERSION: TsVersion = (5, 9, 0);
 
 #[derive(Clone, Copy)]
 enum ExportMatch<'a> {
@@ -957,22 +1351,62 @@ enum ExportMatch<'a> {
     DirPrefix(&'a str),
 }
 
-fn canonicalize_entry_path(path: &Path, fs_cache: Option<&FsCache>) -> PathBuf {
-    let joined = join_paths(&[path]);
-    if let (Some(parent), Some(file_name)) = (joined.parent(), joined.file_name()) {
-        if !parent.as_os_str().is_empty() {
-            let canonical_parent = match fs_cache {
-                Some(fc) => fc.canonicalize(parent),
-                None => crate::utils::path::canonicalize_clean(parent)
-                    .unwrap_or_else(|_| parent.to_path_buf()),
-            };
-            return canonical_parent.join(file_name);
+fn canonicalize_entry_path(path: &Path, _fs_cache: Option<&FsCache>) -> PathBuf {
+    crate::utils::path::canonicalize_parent_preserve_leaf(path)
+}
+
+fn read_typescript_package_version(pkg_json_path: &Path) -> Option<(u32, u32, u32)> {
+    let raw = fs::read_to_string(pkg_json_path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let ver_str = val.get("version")?.as_str()?;
+    let (maj, min, pat) = parse_partial_version(ver_str)?;
+    Some((maj, min.unwrap_or(0), pat.unwrap_or(0)))
+}
+
+fn detect_typescript_version_from_dir(
+    start_dir: &Path,
+    fs_cache: Option<&FsCache>,
+) -> Option<(u32, u32, u32)> {
+    let is_file = |p: &Path| match fs_cache {
+        Some(fc) => fc.is_file(p),
+        None => p.is_file(),
+    };
+    let mut cur = Some(start_dir);
+    while let Some(dir) = cur {
+        let pkg_json = dir
+            .join("node_modules")
+            .join("typescript")
+            .join("package.json");
+        if is_file(&pkg_json) {
+            if let Some(ver) = read_typescript_package_version(&pkg_json) {
+                return Some(ver);
+            }
+        }
+        cur = dir.parent().filter(|p| *p != dir);
+    }
+    None
+}
+
+fn resolve_effective_ts_version(
+    leaf_dir: &Path,
+    explicit_override: Option<(u32, u32, u32)>,
+    fallback_dir: Option<&Path>,
+    fs_cache: Option<&FsCache>,
+) -> (u32, u32, u32) {
+    if let Some(ver) = explicit_override {
+        return ver;
+    }
+    if let Some(ver) = detect_typescript_version_from_dir(leaf_dir, fs_cache) {
+        return ver;
+    }
+    if let Some(fb) = fallback_dir {
+        if fb != leaf_dir {
+            if let Some(ver) = detect_typescript_version_from_dir(fb, fs_cache) {
+                return ver;
+            }
         }
     }
-    match fs_cache {
-        Some(fc) => fc.canonicalize(&joined),
-        None => crate::utils::path::canonicalize_clean(&joined).unwrap_or(joined),
-    }
+    DEFAULT_TS_VERSION
 }
 
 fn parse_partial_version(raw: &str) -> Option<(u32, Option<u32>, Option<u32>)> {
@@ -1130,12 +1564,12 @@ fn matches_ts_version_range(range: &str, ver: (u32, u32, u32)) -> bool {
     false
 }
 
-fn is_active_export_condition(cond: &str) -> bool {
+fn is_active_export_condition(cond: &str, ts_version: (u32, u32, u32)) -> bool {
     if matches!(cond, "node" | "require" | "types" | "default") {
         return true;
     }
     if let Some(range) = cond.strip_prefix("types@") {
-        return matches_ts_version_range(range, ASSUMED_TS_VERSION);
+        return matches_ts_version_range(range, ts_version);
     }
     false
 }
@@ -1282,6 +1716,7 @@ fn resolve_export_value(
     pkg_dir: &Path,
     val: &OrderedJson,
     export_match: ExportMatch<'_>,
+    ts_version: (u32, u32, u32),
     fs_cache: Option<&FsCache>,
 ) -> Option<PathBuf> {
     match val {
@@ -1289,7 +1724,9 @@ fn resolve_export_value(
         OrderedJson::String(s) => resolve_export_target_file(pkg_dir, s, export_match, fs_cache),
         OrderedJson::Array(arr) => {
             for item in arr {
-                if let Some(found) = resolve_export_value(pkg_dir, item, export_match, fs_cache) {
+                if let Some(found) =
+                    resolve_export_value(pkg_dir, item, export_match, ts_version, fs_cache)
+                {
                     return Some(found);
                 }
             }
@@ -1300,9 +1737,9 @@ fn resolve_export_value(
             // (`node`, `require`, `types`, `types@<range>`, `default`) in package.json order.
             // A `null` condition value does not block subsequent matching conditions.
             for (cond, cond_val) in entries {
-                if is_active_export_condition(cond) {
+                if is_active_export_condition(cond, ts_version) {
                     if let Some(found) =
-                        resolve_export_value(pkg_dir, cond_val, export_match, fs_cache)
+                        resolve_export_value(pkg_dir, cond_val, export_match, ts_version, fs_cache)
                     {
                         return Some(found);
                     }
@@ -1318,6 +1755,7 @@ fn resolve_package_exports_config(
     pkg_dir: &Path,
     exports: &OrderedJson,
     subpath: &str,
+    ts_version: (u32, u32, u32),
     fs_cache: Option<&FsCache>,
 ) -> Option<PathBuf> {
     let export_key = if subpath.is_empty() {
@@ -1329,7 +1767,7 @@ fn resolve_package_exports_config(
     match exports {
         OrderedJson::String(_) | OrderedJson::Array(_) => {
             if export_key == "." {
-                resolve_export_value(pkg_dir, exports, ExportMatch::Exact, fs_cache)
+                resolve_export_value(pkg_dir, exports, ExportMatch::Exact, ts_version, fs_cache)
             } else {
                 None
             }
@@ -1338,19 +1776,28 @@ fn resolve_package_exports_config(
             let is_subpath_map = entries.iter().any(|(k, _)| k.starts_with('.'));
             if !is_subpath_map {
                 return if export_key == "." {
-                    resolve_export_value(pkg_dir, exports, ExportMatch::Exact, fs_cache)
+                    resolve_export_value(pkg_dir, exports, ExportMatch::Exact, ts_version, fs_cache)
                 } else {
                     None
                 };
             }
 
             if let Some((_, exact_val)) = entries.iter().find(|(k, _)| k == &export_key) {
-                return resolve_export_value(pkg_dir, exact_val, ExportMatch::Exact, fs_cache);
+                return resolve_export_value(
+                    pkg_dir,
+                    exact_val,
+                    ExportMatch::Exact,
+                    ts_version,
+                    fs_cache,
+                );
             }
 
-            // Pattern (`./*`, `./*.json`) and trailing-slash directory prefix (`./presets/`) match:
-            // longest prefix, then longest suffix.
-            let mut best: Option<(usize, usize, ExportMatch<'_>, &OrderedJson)> = None;
+            // Pattern (`./*`, `./*.json`) and trailing-slash directory prefix (`./presets/`) match.
+            // Matches TypeScript's `comparePatternKeys`:
+            // 1. Larger `base_len` wins (wildcard counts `*` as `star + 1`; dir prefix uses `key.len()`)
+            // 2. On equal `base_len`, wildcard beats non-wildcard directory prefix
+            // 3. On equal wildcard kind, longer total key length wins
+            let mut best: Option<((usize, bool, usize), ExportMatch<'_>, &OrderedJson)> = None;
             for (pat_key, pat_val) in entries {
                 if let Some(star) = pat_key.find('*') {
                     if pat_key[star + 1..].contains('*') {
@@ -1363,29 +1810,22 @@ fn resolve_package_exports_config(
                         && export_key.ends_with(suffix)
                     {
                         let matched = &export_key[prefix.len()..export_key.len() - suffix.len()];
-                        let better = best.map_or(true, |(bp, bs, _, _)| {
-                            prefix.len() > bp || (prefix.len() == bp && suffix.len() > bs)
-                        });
-                        if better {
-                            best = Some((
-                                prefix.len(),
-                                suffix.len(),
-                                ExportMatch::Wildcard(matched),
-                                pat_val,
-                            ));
+                        let score = (star + 1, true, pat_key.len());
+                        if best.map_or(true, |(best_score, _, _)| score > best_score) {
+                            best = Some((score, ExportMatch::Wildcard(matched), pat_val));
                         }
                     }
                 } else if pat_key.ends_with('/') {
                     if let Some(rest) = export_key.strip_prefix(pat_key.as_str()) {
-                        let better = best.map_or(true, |(bp, _, _, _)| pat_key.len() > bp);
-                        if better {
-                            best = Some((pat_key.len(), 0, ExportMatch::DirPrefix(rest), pat_val));
+                        let score = (pat_key.len(), false, pat_key.len());
+                        if best.map_or(true, |(best_score, _, _)| score > best_score) {
+                            best = Some((score, ExportMatch::DirPrefix(rest), pat_val));
                         }
                     }
                 }
             }
-            if let Some((_, _, export_match, pat_val)) = best {
-                return resolve_export_value(pkg_dir, pat_val, export_match, fs_cache);
+            if let Some((_, export_match, pat_val)) = best {
+                return resolve_export_value(pkg_dir, pat_val, export_match, ts_version, fs_cache);
             }
             None
         }
@@ -1396,6 +1836,7 @@ fn resolve_package_exports_config(
 fn resolve_package_extends_in_dir(
     pkg_dir: &Path,
     subpath: &str,
+    ts_version: (u32, u32, u32),
     fs_cache: Option<&FsCache>,
 ) -> Option<PathBuf> {
     let pkg_json_path = pkg_dir.join("package.json");
@@ -1409,7 +1850,9 @@ fn resolve_package_extends_in_dir(
                 exports,
                 OrderedJson::String(_) | OrderedJson::Array(_) | OrderedJson::Object(_)
             ) {
-                return resolve_package_exports_config(pkg_dir, exports, subpath, fs_cache);
+                return resolve_package_exports_config(
+                    pkg_dir, exports, subpath, ts_version, fs_cache,
+                );
             }
         }
         if subpath.is_empty() {
@@ -1442,6 +1885,7 @@ fn resolve_package_extends_in_dir(
 fn resolve_extends_path(
     base_dir: &Path,
     extends_str: &str,
+    ts_version: (u32, u32, u32),
     fs_cache: Option<&FsCache>,
 ) -> Option<PathBuf> {
     let norm_ext = normalize_tsconfig_rel(extends_str);
@@ -1459,8 +1903,17 @@ fn resolve_extends_path(
     while let Some(dir) = cur {
         let pkg_dir = fast_join_path(&dir.join("node_modules"), pkg_name);
         if is_dir(&pkg_dir) {
-            if let Some(config) = resolve_package_extends_in_dir(&pkg_dir, subpath, fs_cache) {
-                return Some(config);
+            if let Some(config) =
+                resolve_package_extends_in_dir(&pkg_dir, subpath, ts_version, fs_cache)
+            {
+                // TypeScript resolves package `extends` via `nodeNextJsonConfigResolver`, which
+                // returns the canonical real file path so subsequent relative `extends` inside a
+                // symlinked config resolve next to the real target file.
+                let real_config = match fs_cache {
+                    Some(fc) => fc.canonicalize(&config),
+                    None => crate::utils::path::canonicalize_clean(&config).unwrap_or(config),
+                };
+                return Some(real_config);
             }
         }
         cur = dir.parent().filter(|p| *p != dir);
@@ -1513,9 +1966,10 @@ struct RawParsedProject {
 
 fn parse_single_project_cached(
     tsconfig_path: &Path,
+    ts_version: TsVersion,
     visited_extends: &mut HashSet<PathBuf>,
     doc_cache: &mut FxHashMap<PathBuf, Option<RawTsConfigDoc>>,
-    parsed_cache: &mut FxHashMap<PathBuf, Option<RawParsedProject>>,
+    parsed_cache: &mut ParsedProjectCache,
     fs_cache: Option<&FsCache>,
 ) -> Option<RawParsedProject> {
     let entry_path = canonicalize_entry_path(tsconfig_path, fs_cache);
@@ -1525,7 +1979,8 @@ fn parse_single_project_cached(
             .unwrap_or_else(|_| entry_path.clone()),
     };
 
-    if let Some(cached) = parsed_cache.get(&entry_path) {
+    let cache_key = (entry_path.clone(), ts_version);
+    if let Some(cached) = parsed_cache.get(&cache_key) {
         return cached.clone();
     }
 
@@ -1560,9 +2015,10 @@ fn parse_single_project_cached(
     let mut exclude: InheritedOption<Vec<TsConfigPathValue>> = InheritedOption::Unset;
 
     for spec in &doc.extends {
-        if let Some(parent_path) = resolve_extends_path(&dir, spec, fs_cache) {
+        if let Some(parent_path) = resolve_extends_path(&dir, spec, ts_version, fs_cache) {
             if let Some(parent_proj) = parse_single_project_cached(
                 &parent_path,
+                ts_version,
                 visited_extends,
                 doc_cache,
                 parsed_cache,
@@ -1614,7 +2070,7 @@ fn parse_single_project_cached(
         include,
         exclude,
     };
-    parsed_cache.insert(entry_path, Some(proj.clone()));
+    parsed_cache.insert(cache_key, Some(proj.clone()));
     Some(proj)
 }
 
@@ -1741,22 +2197,27 @@ fn resolve_reference_tsconfig(
     }
 }
 
-fn load_tsconfig_projects_with_cache(
+fn load_tsconfig_projects_with_options(
     tsconfig_path: &Path,
     fs_cache: Option<&FsCache>,
+    ts_version_override: Option<(u32, u32, u32)>,
+    fallback_ts_search_dir: Option<&Path>,
 ) -> Vec<TsConfigProject> {
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut projects: Vec<TsConfigProject> = Vec::new();
     let mut doc_cache: FxHashMap<PathBuf, Option<RawTsConfigDoc>> = FxHashMap::default();
-    let mut parsed_cache: FxHashMap<PathBuf, Option<RawParsedProject>> = FxHashMap::default();
+    let mut parsed_cache: ParsedProjectCache = FxHashMap::default();
 
+    #[allow(clippy::too_many_arguments)]
     fn visit(
         current: &Path,
         seen: &mut HashSet<PathBuf>,
         projects: &mut Vec<TsConfigProject>,
         doc_cache: &mut FxHashMap<PathBuf, Option<RawTsConfigDoc>>,
-        parsed_cache: &mut FxHashMap<PathBuf, Option<RawParsedProject>>,
+        parsed_cache: &mut ParsedProjectCache,
         fs_cache: Option<&FsCache>,
+        ts_version_override: Option<TsVersion>,
+        fallback_ts_search_dir: Option<&Path>,
     ) {
         let entry_path = canonicalize_entry_path(current, fs_cache);
         let real_path = match fs_cache {
@@ -1774,9 +2235,19 @@ fn load_tsconfig_projects_with_cache(
         else {
             return;
         };
+        let Some(base_dir) = entry_path.parent() else {
+            return;
+        };
+        let ts_version = resolve_effective_ts_version(
+            base_dir,
+            ts_version_override,
+            fallback_ts_search_dir,
+            fs_cache,
+        );
         let mut visited_extends = HashSet::new();
         if let Some(raw) = parse_single_project_cached(
             &entry_path,
+            ts_version,
             &mut visited_extends,
             doc_cache,
             parsed_cache,
@@ -1784,12 +2255,18 @@ fn load_tsconfig_projects_with_cache(
         ) {
             projects.push(finalize_raw_project(raw, fs_cache));
         }
-        let Some(base_dir) = entry_path.parent() else {
-            return;
-        };
         for ref_path in &doc.references {
             let target = resolve_reference_tsconfig(base_dir, ref_path, fs_cache);
-            visit(&target, seen, projects, doc_cache, parsed_cache, fs_cache);
+            visit(
+                &target,
+                seen,
+                projects,
+                doc_cache,
+                parsed_cache,
+                fs_cache,
+                ts_version_override,
+                fallback_ts_search_dir,
+            );
         }
     }
 
@@ -1800,12 +2277,14 @@ fn load_tsconfig_projects_with_cache(
         &mut doc_cache,
         &mut parsed_cache,
         fs_cache,
+        ts_version_override,
+        fallback_ts_search_dir,
     );
     projects
 }
 
 pub fn load_tsconfig_projects(tsconfig_path: &Path) -> Vec<TsConfigProject> {
-    load_tsconfig_projects_with_cache(tsconfig_path, None)
+    load_tsconfig_projects_with_options(tsconfig_path, None, None, None)
 }
 
 pub fn find_nearest_tsconfig(context_dir: &Path) -> Option<PathBuf> {
@@ -3013,6 +3492,413 @@ mod tests {
             auto2.paths[0].1[0].replace('\\', "/"),
             format!("{}/src/*", c2.to_string_lossy().replace('\\', "/"))
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_source_root_rootdirs_selects_owning_referenced_project_by_scope() {
+        let dir = make_temp_dir("shared_rootdirs_scope");
+        fs::create_dir_all(dir.join("src/app")).unwrap();
+        fs::create_dir_all(dir.join("src/tests")).unwrap();
+        fs::create_dir_all(dir.join("gen-app/tests")).unwrap();
+        fs::create_dir_all(dir.join("gen-test/tests")).unwrap();
+
+        let root_ts = dir.join("tsconfig.json");
+        fs::write(
+            &root_ts,
+            r#"{
+  "files": [],
+  "references": [
+    { "path": "./tsconfig.app.json" },
+    { "path": "./tsconfig.test.json" }
+  ]
+}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("tsconfig.app.json"),
+            r#"{
+  "include": ["src/app"],
+  "compilerOptions": { "rootDirs": ["src", "gen-app"] }
+}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("tsconfig.test.json"),
+            r#"{
+  "include": ["src/tests"],
+  "compilerOptions": { "rootDirs": ["src", "gen-test"] }
+}"#,
+        )
+        .unwrap();
+
+        let canonical_dir = crate::utils::path::canonicalize_clean(&dir).unwrap();
+        let resolver = TsConfigResolver::new(Some(root_ts));
+        let proj = resolver
+            .resolve_project_arc(&dir.join("src/tests"))
+            .expect("merged project");
+        assert!(proj.has_file_scoped_root_dirs());
+
+        let test_file = canonical_dir.join("src/tests/a.ts");
+        let test_candidate = canonical_dir.join("src/tests/fixture");
+        let test_alts = proj.root_dir_candidates_for_importer(
+            Some(&test_file),
+            Some(&canonical_dir.join("src/tests")),
+            &test_candidate,
+            false,
+        );
+        assert_eq!(
+            test_alts,
+            vec![canonical_dir
+                .join("gen-test/tests/fixture")
+                .to_string_lossy()
+                .into_owned()]
+        );
+
+        let app_file = canonical_dir.join("src/app/a.ts");
+        let app_candidate = canonical_dir.join("src/app/fixture");
+        let app_alts = proj.root_dir_candidates_for_importer(
+            Some(&app_file),
+            Some(&canonical_dir.join("src/app")),
+            &app_candidate,
+            false,
+        );
+        assert_eq!(
+            app_alts,
+            vec![canonical_dir
+                .join("gen-app/app/fixture")
+                .to_string_lossy()
+                .into_owned()]
+        );
+
+        // Generated file outside `include: ["src/tests"]` still falls back to matching `gen-test`
+        let gen_file = canonical_dir.join("gen-test/tests/fixture.ts");
+        let gen_candidate = canonical_dir.join("gen-test/tests/a");
+        let gen_alts = proj.root_dir_candidates_for_importer(
+            Some(&gen_file),
+            Some(&canonical_dir.join("gen-test/tests")),
+            &gen_candidate,
+            false,
+        );
+        assert_eq!(
+            gen_alts,
+            vec![canonical_dir
+                .join("src/tests/a")
+                .to_string_lossy()
+                .into_owned()]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn package_extends_symlink_resolves_relative_extends_from_real_target_dir() {
+        use std::os::unix::fs::symlink;
+
+        let dir = make_temp_dir("pkg_extends_symlink_real");
+        let shared = dir.join("shared");
+        let links = dir.join("links");
+        let pkg = dir.join("app/node_modules/cfg");
+        let app = dir.join("app");
+        fs::create_dir_all(&shared).unwrap();
+        fs::create_dir_all(&links).unwrap();
+        fs::create_dir_all(&pkg).unwrap();
+        fs::create_dir_all(app.join("src")).unwrap();
+
+        fs::write(
+            shared.join("base.json"),
+            r#"{ "compilerOptions": { "paths": { "@from-real/*": ["${configDir}/src/*"] } } }"#,
+        )
+        .unwrap();
+        fs::write(
+            links.join("base.json"),
+            r#"{ "compilerOptions": { "paths": { "@from-link/*": ["${configDir}/src/*"] } } }"#,
+        )
+        .unwrap();
+        fs::write(shared.join("preset.json"), r#"{ "extends": "./base.json" }"#).unwrap();
+        fs::write(
+            pkg.join("package.json"),
+            r#"{ "name": "cfg", "exports": { ".": "./preset.json" } }"#,
+        )
+        .unwrap();
+        symlink(shared.join("preset.json"), pkg.join("preset.json")).unwrap();
+        symlink(shared.join("preset.json"), links.join("preset.json")).unwrap();
+
+        // Package extends follows symlink to real file (`shared/preset.json`), loading `shared/base.json`.
+        let ts_pkg = app.join("tsconfig.pkg.json");
+        fs::write(&ts_pkg, r#"{ "extends": "cfg" }"#).unwrap();
+        let proj_pkg = TsConfigResolver::new(Some(ts_pkg))
+            .resolve_project_arc(&app)
+            .unwrap();
+        assert_eq!(proj_pkg.paths.len(), 1);
+        assert_eq!(proj_pkg.paths[0].0, "@from-real/*");
+        assert!(proj_pkg.paths[0].1[0]
+            .replace('\\', "/")
+            .ends_with("/app/src/*"));
+
+        // Relative extends preserves symlink entry dir (`links/preset.json`), loading `links/base.json`.
+        let ts_rel = app.join("tsconfig.rel.json");
+        fs::write(&ts_rel, r#"{ "extends": "../links/preset.json" }"#).unwrap();
+        let proj_rel = TsConfigResolver::new(Some(ts_rel))
+            .resolve_project_arc(&app)
+            .unwrap();
+        assert_eq!(proj_rel.paths.len(), 1);
+        assert_eq!(proj_rel.paths[0].0, "@from-link/*");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn package_exports_wildcard_beats_dir_prefix_regardless_of_order() {
+        let dir = make_temp_dir("pkg_exports_pattern_order");
+        let app = dir.join("app");
+        fs::create_dir_all(&app).unwrap();
+
+        // Test both declaration orders: dir-first and wildcard-first
+        for (pkg_name, exports_json) in [
+            (
+                "cfg-dir-first",
+                r#"{
+  "./presets/": "./legacy/",
+  "./presets/*": "./modern/*"
+}"#,
+            ),
+            (
+                "cfg-wild-first",
+                r#"{
+  "./presets/*": "./modern/*",
+  "./presets/": "./legacy/"
+}"#,
+            ),
+            (
+                "cfg-tie-baselen",
+                r#"{
+  "./presets/": "./legacy/",
+  "./preset/*": "./modern/*"
+}"#,
+            ),
+            (
+                "cfg-trailer-wins",
+                r#"{
+  "./presets/*": "./legacy/*",
+  "./presets/*.json": "./modern/*.json"
+}"#,
+            ),
+        ] {
+            let pkg = dir.join("node_modules").join(pkg_name);
+            fs::create_dir_all(pkg.join("legacy")).unwrap();
+            fs::create_dir_all(pkg.join("modern")).unwrap();
+            fs::write(
+                pkg.join("package.json"),
+                format!(r#"{{ "name": "{}", "exports": {} }}"#, pkg_name, exports_json),
+            )
+            .unwrap();
+            fs::write(
+                pkg.join("legacy/node.json"),
+                r#"{ "compilerOptions": { "paths": { "@legacy/*": ["${configDir}/src/*"] } } }"#,
+            )
+            .unwrap();
+            fs::write(
+                pkg.join("modern/node.json"),
+                r#"{ "compilerOptions": { "paths": { "@modern/*": ["${configDir}/src/*"] } } }"#,
+            )
+            .unwrap();
+
+            let spec = format!("{}/presets/node.json", pkg_name);
+            let ts = app.join(format!("tsconfig.{}.json", pkg_name));
+            fs::write(&ts, format!(r#"{{ "extends": "{}" }}"#, spec)).unwrap();
+            let proj = TsConfigResolver::new(Some(ts))
+                .resolve_project_arc(&app)
+                .unwrap();
+            if pkg_name == "cfg-tie-baselen" {
+                // `./preset/*` does not match `./presets/node.json` (`./preset/` prefix mismatch),
+                // so `./presets/` is the only matching key.
+                assert_eq!(proj.paths[0].0, "@legacy/*");
+            } else {
+                assert_eq!(
+                    proj.paths[0].0, "@modern/*",
+                    "expected wildcard/trailer preset to win for {}",
+                    pkg_name
+                );
+            }
+        }
+
+        // Exact equal base_len where BOTH match: `./presets/` (base_len 10) vs `./preset*` (star at 8 -> base_len 9),
+        // and `./ab/` (base_len 5, non-wildcard) vs `./ab*` (star at 4 -> base_len 5, wildcard)!
+        let pkg_eq = dir.join("node_modules/cfg-eq-base");
+        fs::create_dir_all(pkg_eq.join("legacy")).unwrap();
+        fs::create_dir_all(pkg_eq.join("modern")).unwrap();
+        fs::write(
+            pkg_eq.join("package.json"),
+            r#"{
+  "name": "cfg-eq-base",
+  "exports": {
+    "./ab/": "./legacy/",
+    "./ab*": "./modern*"
+  }
+}"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg_eq.join("legacy/node.json"),
+            r#"{ "compilerOptions": { "paths": { "@legacy/*": ["${configDir}/src/*"] } } }"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg_eq.join("modern/node.json"),
+            r#"{ "compilerOptions": { "paths": { "@modern/*": ["${configDir}/src/*"] } } }"#,
+        )
+        .unwrap();
+        let ts_eq = app.join("tsconfig.eq.json");
+        fs::write(&ts_eq, r#"{ "extends": "cfg-eq-base/ab/node.json" }"#).unwrap();
+        let proj_eq = TsConfigResolver::new(Some(ts_eq))
+            .resolve_project_arc(&app)
+            .unwrap();
+        assert_eq!(
+            proj_eq.paths[0].0, "@modern/*",
+            "wildcard `./ab*` must beat dir prefix `./ab/` on equal base_len"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn package_exports_types_version_uses_project_typescript_and_explicit_override() {
+        let dir = make_temp_dir("pkg_exports_ts_version");
+        let shared_pkg = dir.join("node_modules/cfg");
+        fs::create_dir_all(&shared_pkg).unwrap();
+        fs::write(
+            shared_pkg.join("package.json"),
+            r#"{
+  "name": "cfg",
+  "exports": {
+    ".": {
+      "types@>=5.9.2": "./modern.json",
+      "default": "./legacy.json"
+    }
+  }
+}"#,
+        )
+        .unwrap();
+        fs::write(
+            shared_pkg.join("modern.json"),
+            r#"{ "compilerOptions": { "paths": { "@modern/*": ["${configDir}/src/*"] } } }"#,
+        )
+        .unwrap();
+        fs::write(
+            shared_pkg.join("legacy.json"),
+            r#"{ "compilerOptions": { "paths": { "@legacy/*": ["${configDir}/src/*"] } } }"#,
+        )
+        .unwrap();
+
+        // Shared intermediate base config extended by two sibling monorepo projects with different TS versions
+        let shared_base = dir.join("shared/base.json");
+        fs::create_dir_all(dir.join("shared")).unwrap();
+        fs::write(&shared_base, r#"{ "extends": "cfg" }"#).unwrap();
+
+        let app_modern = dir.join("packages/modern");
+        let app_legacy = dir.join("packages/legacy");
+        fs::create_dir_all(app_modern.join("node_modules/typescript")).unwrap();
+        fs::create_dir_all(app_legacy.join("node_modules/typescript")).unwrap();
+        fs::write(
+            app_modern.join("node_modules/typescript/package.json"),
+            r#"{ "name": "typescript", "version": "5.9.3" }"#,
+        )
+        .unwrap();
+        fs::write(
+            app_legacy.join("node_modules/typescript/package.json"),
+            r#"{ "name": "typescript", "version": "5.9.0" }"#,
+        )
+        .unwrap();
+        fs::write(
+            app_modern.join("tsconfig.json"),
+            r#"{ "extends": "../../shared/base.json" }"#,
+        )
+        .unwrap();
+        fs::write(
+            app_legacy.join("tsconfig.json"),
+            r#"{ "extends": "../../shared/base.json" }"#,
+        )
+        .unwrap();
+
+        // Monorepo solution referencing both projects must not cross-contaminate parsed_cache
+        let root_ts = dir.join("tsconfig.json");
+        fs::write(
+            &root_ts,
+            r#"{
+  "files": [],
+  "references": [
+    { "path": "./packages/modern" },
+    { "path": "./packages/legacy" }
+  ]
+}"#,
+        )
+        .unwrap();
+        let mono_resolver = TsConfigResolver::new(Some(root_ts));
+        let proj_modern = mono_resolver.resolve_project_arc(&app_modern).unwrap();
+        let proj_legacy = mono_resolver.resolve_project_arc(&app_legacy).unwrap();
+        assert_eq!(proj_modern.paths[0].0, "@modern/*");
+        assert_eq!(proj_legacy.paths[0].0, "@legacy/*");
+
+        // Explicit version override selects different presets on the exact same tsconfig without installed typescript
+        let standalone = dir.join("standalone");
+        fs::create_dir_all(&standalone).unwrap();
+        let standalone_ts = standalone.join("tsconfig.json");
+        fs::write(&standalone_ts, r#"{ "extends": "cfg" }"#).unwrap();
+
+        let proj_default = TsConfigResolver::new(Some(standalone_ts.clone()))
+            .resolve_project_arc(&standalone)
+            .unwrap();
+        assert_eq!(proj_default.paths[0].0, "@legacy/*");
+
+        let proj_v593 = TsConfigResolver::new(Some(standalone_ts.clone()))
+            .with_ts_version((5, 9, 3))
+            .resolve_project_arc(&standalone)
+            .unwrap();
+        assert_eq!(proj_v593.paths[0].0, "@modern/*");
+
+        let proj_v580 = TsConfigResolver::new(Some(standalone_ts))
+            .with_ts_version((5, 8, 0))
+            .resolve_project_arc(&standalone)
+            .unwrap();
+        assert_eq!(proj_v580.paths[0].0, "@legacy/*");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absolute_tsconfig_with_symlink_and_dotdot_loads_os_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = make_temp_dir("abs_tsconfig_symlink_dotdot");
+        let r1_app = dir.join("releases/r1/app");
+        let workspace = dir.join("workspace");
+        fs::create_dir_all(&r1_app).unwrap();
+        fs::create_dir_all(&workspace).unwrap();
+
+        fs::write(
+            dir.join("releases/r1/tsconfig.json"),
+            r#"{ "compilerOptions": { "paths": { "@r1/*": ["./src/*"] } } }"#,
+        )
+        .unwrap();
+        fs::write(
+            workspace.join("tsconfig.json"),
+            r#"{ "compilerOptions": { "paths": { "@ws/*": ["./src/*"] } } }"#,
+        )
+        .unwrap();
+        symlink(&r1_app, workspace.join("current")).unwrap();
+
+        let raw = PathBuf::from(format!(
+            "{}/current/../tsconfig.json",
+            workspace.to_string_lossy()
+        ));
+        let proj = TsConfigResolver::new(Some(raw))
+            .resolve_project_arc(&dir.join("releases/r1"))
+            .unwrap();
+        assert_eq!(proj.paths[0].0, "@r1/*");
 
         let _ = fs::remove_dir_all(&dir);
     }

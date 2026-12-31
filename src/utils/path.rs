@@ -39,15 +39,27 @@ pub fn canonicalize_clean(path: &Path) -> std::io::Result<PathBuf> {
 /// Canonicalize the parent directory while preserving the leaf filename itself.
 /// Used for `tsconfig.json` entry paths so symlinked leaf configs keep their lexical
 /// directory for `${configDir}` (matching TypeScript) while resolving ancestor symlinks
-/// such as `/tmp` -> `/private/tmp`.
+/// such as `/tmp` -> `/private/tmp` and symlink + `..` traversal in OS filesystem order.
 #[inline]
 pub fn canonicalize_parent_preserve_leaf(path: &Path) -> PathBuf {
+    if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(canonical_parent) = canonicalize_clean(parent) {
+                return canonical_parent.join(file_name);
+            }
+        } else if let Ok(canonical_cwd) = canonicalize_clean(Path::new(".")) {
+            return canonical_cwd.join(file_name);
+        }
+    }
+    if let Ok(canon) = canonicalize_clean(path) {
+        return canon;
+    }
     let joined = join_paths(&[path]);
     if let (Some(parent), Some(file_name)) = (joined.parent(), joined.file_name()) {
         if !parent.as_os_str().is_empty() {
-            let canonical_parent =
-                canonicalize_clean(parent).unwrap_or_else(|_| parent.to_path_buf());
-            return canonical_parent.join(file_name);
+            if let Ok(canonical_parent) = canonicalize_clean(parent) {
+                return canonical_parent.join(file_name);
+            }
         }
     }
     canonicalize_clean(&joined).unwrap_or(joined)
@@ -254,5 +266,48 @@ mod tests {
         let paths = ["/users/john", "../..", "documents"];
         let full_path = join_paths(&paths);
         assert_eq!(full_path, PathBuf::from("/documents"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonicalize_parent_preserve_leaf_resolves_symlink_before_parent_dir() {
+        use std::os::unix::fs::symlink;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "dpdm_path_symlink_dotdot_{}_{}",
+            std::process::id(),
+            ts
+        ));
+        let r1_app = root.join("releases/r1/app");
+        let workspace = root.join("workspace");
+        let configs = root.join("configs");
+        std::fs::create_dir_all(&r1_app).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&configs).unwrap();
+
+        let shared_cfg = configs.join("shared.json");
+        std::fs::write(&shared_cfg, "{}").unwrap();
+        let r1_ts = root.join("releases/r1/tsconfig.json");
+        symlink(&shared_cfg, &r1_ts).unwrap();
+        std::fs::write(workspace.join("tsconfig.json"), "{}").unwrap();
+        symlink(&r1_app, workspace.join("current")).unwrap();
+
+        // Raw path with symlink + `..`: OS follows `current` to `releases/r1/app` before `..`,
+        // reaching `releases/r1/tsconfig.json`, and preserves the symlink leaf filename.
+        let raw = PathBuf::from(format!(
+            "{}/current/../tsconfig.json",
+            workspace.to_string_lossy()
+        ));
+        let expected = canonicalize_clean(&root.join("releases/r1"))
+            .unwrap()
+            .join("tsconfig.json");
+        assert_eq!(canonicalize_parent_preserve_leaf(&raw), expected);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

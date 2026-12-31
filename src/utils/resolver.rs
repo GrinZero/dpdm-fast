@@ -383,18 +383,28 @@ impl FastResolver {
         &self,
         project: &TsConfigProject,
         dir: &Path,
+        importer_file: Option<&Path>,
         request: &str,
         candidate: &Path,
         extensions: &[String],
     ) -> Option<String> {
         let trailing_sep = has_trailing_sep(request);
-        let mut candidates = project.root_dir_candidates(candidate, trailing_sep);
-        if candidates.is_empty() {
-            let canonical_dir = self.fs_cache.canonicalize(dir);
-            if canonical_dir != dir {
-                let canonical_candidate = fast_join_path(&canonical_dir, request);
-                candidates = project.root_dir_candidates(&canonical_candidate, trailing_sep);
-            }
+        let canonical_file = importer_file.map(|f| self.fs_cache.canonicalize(f));
+        let canonical_dir = self.fs_cache.canonicalize(dir);
+        let mut candidates = project.root_dir_candidates_for_importer(
+            canonical_file.as_deref(),
+            Some(&canonical_dir),
+            candidate,
+            trailing_sep,
+        );
+        if candidates.is_empty() && canonical_dir != dir {
+            let canonical_candidate = fast_join_path(&canonical_dir, request);
+            candidates = project.root_dir_candidates_for_importer(
+                canonical_file.as_deref(),
+                Some(&canonical_dir),
+                &canonical_candidate,
+                trailing_sep,
+            );
         }
         for alt in candidates {
             if let Some(resolved) = self.append_suffix_canonical(&alt, extensions) {
@@ -427,6 +437,16 @@ impl FastResolver {
     pub fn resolve_in_ctx_uncached(
         &self,
         dir_ctx: &DirResolveCtx,
+        request: &str,
+        extensions: &[String],
+    ) -> Option<String> {
+        self.resolve_in_ctx_for_file(dir_ctx, None, request, extensions)
+    }
+
+    pub fn resolve_in_ctx_for_file(
+        &self,
+        dir_ctx: &DirResolveCtx,
+        importer_file: Option<&Path>,
         request: &str,
         extensions: &[String],
     ) -> Option<String> {
@@ -505,6 +525,7 @@ impl FastResolver {
                                 if let Some(resolved) = self.resolve_via_root_dirs(
                                     project,
                                     &dir_ctx.dir,
+                                    importer_file,
                                     request,
                                     &candidate,
                                     extensions,
@@ -528,6 +549,7 @@ impl FastResolver {
                     return self.resolve_via_root_dirs(
                         project,
                         &dir_ctx.dir,
+                        importer_file,
                         request,
                         &new_path,
                         extensions,
@@ -649,7 +671,12 @@ pub async fn simple_resolver(
                         .unwrap_or_else(|_| ctx_path.to_path_buf());
                     let candidate = fast_join_path(&canonical_ctx, request);
                     let trailing_sep = has_trailing_sep(request);
-                    for alt in project.root_dir_candidates(&candidate, trailing_sep) {
+                    for alt in project.root_dir_candidates_for_importer(
+                        None,
+                        Some(&canonical_ctx),
+                        &candidate,
+                        trailing_sep,
+                    ) {
                         if let Some(resolved) = append_suffix(&alt, extensions).await? {
                             return Ok(Some(resolved));
                         }

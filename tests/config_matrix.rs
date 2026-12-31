@@ -1655,3 +1655,382 @@ export const all = [s, bu, b];
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn shared_source_root_referenced_projects_resolve_rootdirs_by_include_and_files_cli() {
+    // Case A: Two referenced projects share `src` in `rootDirs`, distinguished by `include`
+    let dir = temp_dir("shared_rootdirs_include_cli");
+    write_file(
+        &dir,
+        "tsconfig.json",
+        r#"{
+  "files": [],
+  "references": [
+    { "path": "./tsconfig.app.json" },
+    { "path": "./tsconfig.test.json" }
+  ]
+}"#,
+    );
+    write_file(
+        &dir,
+        "tsconfig.app.json",
+        r#"{
+  "include": ["src/app"],
+  "compilerOptions": { "rootDirs": ["src", "gen-app"] }
+}"#,
+    );
+    write_file(
+        &dir,
+        "tsconfig.test.json",
+        r#"{
+  "include": ["src/tests"],
+  "compilerOptions": { "rootDirs": ["src", "gen-test"] }
+}"#,
+    );
+    write_file(
+        &dir,
+        "src/app/a.ts",
+        "import { f } from './fixture'; export const a = f;\n",
+    );
+    write_file(
+        &dir,
+        "src/tests/a.ts",
+        "import { f } from './fixture'; export const t = f;\n",
+    );
+    write_file(
+        &dir,
+        "gen-app/app/fixture.ts",
+        "export const f = 'app';\n",
+    );
+    // Decoy file in gen-app/tests/ must NOT shadow gen-test/tests/fixture.ts for src/tests/a.ts
+    write_file(
+        &dir,
+        "gen-app/tests/fixture.ts",
+        "export const f = 'wrong-app-gen';\n",
+    );
+    write_file(
+        &dir,
+        "gen-test/tests/fixture.ts",
+        "import './a'; export const f = 'test';\n",
+    );
+
+    let out_file = dir.join("out.json");
+    let out = run_dpdm(
+        &[
+            "--tsconfig",
+            "tsconfig.json",
+            "--no-progress",
+            "--exit-code",
+            "circular:1",
+            "-o",
+            out_file.to_str().unwrap(),
+            "src/app/a.ts",
+            "src/tests/a.ts",
+        ],
+        &dir,
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let json: Value = serde_json::from_str(&fs::read_to_string(&out_file).unwrap()).unwrap();
+    assert_eq!(
+        json["tree"]["src/app/a.ts"][0]["id"].as_str(),
+        Some("gen-app/app/fixture.ts")
+    );
+    assert_eq!(
+        json["tree"]["src/tests/a.ts"][0]["id"].as_str(),
+        Some("gen-test/tests/fixture.ts")
+    );
+    assert_eq!(
+        json["circulars"],
+        serde_json::json!([["gen-test/tests/fixture.ts", "src/tests/a.ts"]])
+    );
+    let _ = fs::remove_dir_all(&dir);
+
+    // Case B: Two referenced projects share `src` AND files live in the SAME directory, distinguished by `files`
+    let dir_same = temp_dir("shared_rootdirs_same_dir_files_cli");
+    write_file(
+        &dir_same,
+        "tsconfig.json",
+        r#"{
+  "files": [],
+  "references": [
+    { "path": "./tsconfig.app.json" },
+    { "path": "./tsconfig.test.json" }
+  ]
+}"#,
+    );
+    write_file(
+        &dir_same,
+        "tsconfig.app.json",
+        r#"{
+  "files": ["src/app.ts"],
+  "compilerOptions": { "rootDirs": ["src", "gen-app"] }
+}"#,
+    );
+    write_file(
+        &dir_same,
+        "tsconfig.test.json",
+        r#"{
+  "files": ["src/test.ts"],
+  "compilerOptions": { "rootDirs": ["src", "gen-test"] }
+}"#,
+    );
+    write_file(
+        &dir_same,
+        "src/app.ts",
+        "import { f } from './fixture'; export const a = f;\n",
+    );
+    write_file(
+        &dir_same,
+        "src/test.ts",
+        "import { f } from './fixture'; export const t = f;\n",
+    );
+    write_file(
+        &dir_same,
+        "gen-app/fixture.ts",
+        "export const f = 'app';\n",
+    );
+    write_file(
+        &dir_same,
+        "gen-test/fixture.ts",
+        "import './test'; export const f = 'test';\n",
+    );
+
+    let out_same = dir_same.join("out.json");
+    let out_b = run_dpdm(
+        &[
+            "--tsconfig",
+            "tsconfig.json",
+            "--no-progress",
+            "--exit-code",
+            "circular:1",
+            "-o",
+            out_same.to_str().unwrap(),
+            "src/app.ts",
+            "src/test.ts",
+        ],
+        &dir_same,
+    );
+    assert_eq!(out_b.status.code(), Some(1));
+    let json_b: Value = serde_json::from_str(&fs::read_to_string(&out_same).unwrap()).unwrap();
+    assert_eq!(
+        json_b["tree"]["src/app.ts"][0]["id"].as_str(),
+        Some("gen-app/fixture.ts")
+    );
+    assert_eq!(
+        json_b["tree"]["src/test.ts"][0]["id"].as_str(),
+        Some("gen-test/fixture.ts")
+    );
+    assert_eq!(
+        json_b["circulars"],
+        serde_json::json!([["gen-test/fixture.ts", "src/test.ts"]])
+    );
+    let _ = fs::remove_dir_all(&dir_same);
+}
+
+#[cfg(unix)]
+#[test]
+fn package_extends_symlink_and_absolute_dotdot_tsconfig_cli() {
+    use std::os::unix::fs::symlink;
+
+    // 1. Package extends hitting symlinked config resolves relative `./base.json` from real target dir
+    let dir = temp_dir("pkg_extends_symlink_cli");
+    write_file(
+        &dir,
+        "shared/base.json",
+        r#"{ "compilerOptions": { "paths": { "@local/*": ["${configDir}/src/*"] } } }"#,
+    );
+    write_file(&dir, "shared/preset.json", r#"{ "extends": "./base.json" }"#);
+    write_file(
+        &dir,
+        "app/node_modules/cfg/package.json",
+        r#"{ "name": "cfg", "exports": { ".": "./preset.json" } }"#,
+    );
+    symlink(
+        dir.join("shared/preset.json"),
+        dir.join("app/node_modules/cfg/preset.json"),
+    )
+    .unwrap();
+    write_file(&dir, "app/tsconfig.json", r#"{ "extends": "cfg" }"#);
+    write_file(
+        &dir,
+        "app/src/a.ts",
+        "import { b } from '@local/b'; export const a = b;\n",
+    );
+    write_file(&dir, "app/src/b.ts", "import './a'; export const b = 1;\n");
+
+    let out_file = dir.join("out.json");
+    let out = run_dpdm(
+        &[
+            "--tsconfig",
+            "app/tsconfig.json",
+            "--no-progress",
+            "--exit-code",
+            "circular:1",
+            "-o",
+            out_file.to_str().unwrap(),
+            "app/src/a.ts",
+        ],
+        &dir,
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let json: Value = serde_json::from_str(&fs::read_to_string(&out_file).unwrap()).unwrap();
+    assert_eq!(
+        json["tree"]["app/src/a.ts"][0]["id"].as_str(),
+        Some("app/src/b.ts")
+    );
+    assert_eq!(
+        json["circulars"],
+        serde_json::json!([["app/src/a.ts", "app/src/b.ts"]])
+    );
+    let _ = fs::remove_dir_all(&dir);
+
+    // 2. Absolute and relative `--tsconfig` through symlink + `..` loads OS-resolved parent config
+    let dir2 = temp_dir("abs_dotdot_symlink_tsconfig_cli");
+    write_file(
+        &dir2,
+        "releases/r1/tsconfig.json",
+        r#"{ "compilerOptions": { "paths": { "@r1/*": ["./app/src/*"] } } }"#,
+    );
+    write_file(
+        &dir2,
+        "workspace/tsconfig.json",
+        r#"{ "compilerOptions": { "paths": { "@ws/*": ["./src/*"] } } }"#,
+    );
+    write_file(
+        &dir2,
+        "releases/r1/app/src/a.ts",
+        "import { b } from '@r1/b'; export const a = b;\n",
+    );
+    write_file(&dir2, "releases/r1/app/src/b.ts", "export const b = 1;\n");
+    symlink(
+        dir2.join("releases/r1/app"),
+        dir2.join("workspace/current"),
+    )
+    .unwrap();
+
+    let raw_abs = format!(
+        "{}/workspace/current/../tsconfig.json",
+        dir2.to_string_lossy()
+    );
+    let out_abs = dir2.join("out_abs.json");
+    let (_, json_abs) = run_dpdm_json(
+        &[
+            "--tsconfig",
+            &raw_abs,
+            "--no-tree",
+            "--no-circular",
+            "--no-warning",
+            "releases/r1/app/src/a.ts",
+        ],
+        &dir2,
+        &out_abs,
+    );
+    assert_eq!(
+        json_abs["tree"]["releases/r1/app/src/a.ts"][0]["id"].as_str(),
+        Some("releases/r1/app/src/b.ts")
+    );
+
+    // Also works when `workspace/tsconfig.json` does NOT exist and `--tsconfig` is relative
+    fs::remove_file(dir2.join("workspace/tsconfig.json")).unwrap();
+    let out_rel = dir2.join("out_rel.json");
+    let (_, json_rel) = run_dpdm_json(
+        &[
+            "--tsconfig",
+            "current/../tsconfig.json",
+            "--no-tree",
+            "--no-circular",
+            "--no-warning",
+            "../releases/r1/app/src/a.ts",
+        ],
+        &dir2.join("workspace"),
+        &out_rel,
+    );
+    assert_eq!(
+        json_rel["tree"]["../releases/r1/app/src/a.ts"][0]["id"].as_str(),
+        Some("../releases/r1/app/src/b.ts")
+    );
+
+    let _ = fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn package_exports_types_version_selects_preset_from_project_typescript_cli() {
+    let dir = temp_dir("types_version_cli");
+    write_file(
+        &dir,
+        "node_modules/cfg/package.json",
+        r#"{
+  "name": "cfg",
+  "exports": {
+    ".": {
+      "types@>=5.9.2": "./modern.json",
+      "default": "./legacy.json"
+    }
+  }
+}"#,
+    );
+    write_file(
+        &dir,
+        "node_modules/cfg/modern.json",
+        r#"{ "compilerOptions": { "paths": { "@preset/*": ["${configDir}/src/modern/*"] } } }"#,
+    );
+    write_file(
+        &dir,
+        "node_modules/cfg/legacy.json",
+        r#"{ "compilerOptions": { "paths": { "@preset/*": ["${configDir}/src/legacy/*"] } } }"#,
+    );
+
+    for (app_name, ts_ver, expected) in [
+        ("app-modern", "5.9.3", "app-modern/src/modern/b.ts"),
+        ("app-legacy", "5.8.0", "app-legacy/src/legacy/b.ts"),
+    ] {
+        write_file(
+            &dir,
+            &format!("{}/node_modules/typescript/package.json", app_name),
+            &format!(r#"{{ "name": "typescript", "version": "{}" }}"#, ts_ver),
+        );
+        write_file(
+            &dir,
+            &format!("{}/tsconfig.json", app_name),
+            r#"{ "extends": "cfg" }"#,
+        );
+        write_file(
+            &dir,
+            &format!("{}/src/a.ts", app_name),
+            "import { b } from '@preset/b'; export const a = b;\n",
+        );
+        write_file(
+            &dir,
+            &format!("{}/src/modern/b.ts", app_name),
+            "export const b = 'modern';\n",
+        );
+        write_file(
+            &dir,
+            &format!("{}/src/legacy/b.ts", app_name),
+            "export const b = 'legacy';\n",
+        );
+
+        let out_file = dir.join(format!("{}.json", app_name));
+        let (_, json) = run_dpdm_json(
+            &[
+                "--tsconfig",
+                &format!("{}/tsconfig.json", app_name),
+                "--no-tree",
+                "--no-circular",
+                "--no-warning",
+                &format!("{}/src/a.ts", app_name),
+            ],
+            &dir,
+            &out_file,
+        );
+        assert_eq!(
+            json["tree"][format!("{}/src/a.ts", app_name)][0]["id"].as_str(),
+            Some(expected),
+            "unexpected preset for {} (TS {})",
+            app_name,
+            ts_ver
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

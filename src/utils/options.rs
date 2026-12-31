@@ -122,7 +122,7 @@ pub fn try_normalize_options(options: Option<ParseOptions>) -> Result<ParseOptio
         let ts_path = if Path::new(raw_ts).is_absolute() {
             PathBuf::from(raw_ts)
         } else {
-            join_paths(&[cwd_canonical.as_path(), Path::new(raw_ts)])
+            cwd_canonical.join(raw_ts)
         };
         if !ts_path.is_file() {
             return Err(format!("specified tsconfig \"{}\" is not a file", raw_ts));
