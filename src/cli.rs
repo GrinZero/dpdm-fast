@@ -12,9 +12,10 @@ use crate::utils::pretty::pretty_tree;
 use crate::utils::progress::default_progress_enabled;
 use crate::utils::shorten::shorten_path;
 use crate::utils::tree::{
-    group_circulars_by_package_cached, group_dependency_tree_by_package_cached,
-    group_entries_by_package_cached, parse_circular_ref, parse_warnings, unique_circulars,
-    PackageNameCache, SkippedImport, WarningOptions,
+    canonical_tree_keys, group_circulars_by_package_cached,
+    group_dependency_tree_by_package_cached, group_entries_by_package_cached,
+    parse_circular_with_entries, parse_warnings, unique_circulars, PackageNameCache,
+    SkippedImport, WarningOptions,
 };
 use regex::Regex;
 use std::collections::HashSet;
@@ -347,8 +348,7 @@ fn write_output_json(
     if tree.is_empty() {
         buf.extend_from_slice(b"{}");
     } else {
-        let mut keys: Vec<&str> = tree.keys().map(|s| s.as_str()).collect();
-        keys.sort_unstable();
+        let keys: Vec<&str> = canonical_tree_keys(tree, entries);
         buf.extend_from_slice(b"{\n");
         for (ki, k) in keys.iter().enumerate() {
             if ki > 0 {
@@ -876,14 +876,28 @@ where
     };
     let displayed_tree: &DependencyTree = grouped_tree_opt.as_ref().unwrap_or(&dependency_tree);
 
+    let displayed_entries: Vec<String> = if group_by_package {
+        group_entries_by_package_cached(&entries, &context, &mut pkg_cache)
+    } else {
+        entries.clone()
+    };
+
     let skip_dyn_circular = skip_dynamic_imports.as_deref() == Some("circular");
     let circulars: Vec<Vec<String>> = if show_circular || output.is_some() || !exit_codes.is_empty()
     {
         if group_by_package {
-            let mut combined =
-                parse_circular_ref(displayed_tree, skip_dyn_circular, &skipped_imports);
-            let file_circulars =
-                parse_circular_ref(&dependency_tree, skip_dyn_circular, &skipped_imports);
+            let mut combined = parse_circular_with_entries(
+                displayed_tree,
+                &displayed_entries,
+                skip_dyn_circular,
+                &skipped_imports,
+            );
+            let file_circulars = parse_circular_with_entries(
+                &dependency_tree,
+                &entries,
+                skip_dyn_circular,
+                &skipped_imports,
+            );
             combined.extend(group_circulars_by_package_cached(
                 &file_circulars,
                 &context,
@@ -891,7 +905,12 @@ where
             ));
             unique_circulars(combined)
         } else {
-            parse_circular_ref(displayed_tree, skip_dyn_circular, &skipped_imports)
+            parse_circular_with_entries(
+                displayed_tree,
+                &entries,
+                skip_dyn_circular,
+                &skipped_imports,
+            )
         }
     } else {
         vec![]
@@ -902,12 +921,6 @@ where
     let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
 
     if output.is_some() || show_tree {
-        let displayed_entries: Vec<String> = if group_by_package {
-            group_entries_by_package_cached(&entries, &context, &mut pkg_cache)
-        } else {
-            entries
-        };
-
         if let Some(ref output_path) = output {
             let resolved_out = if Path::new(output_path).is_absolute() {
                 PathBuf::from(output_path)

@@ -671,3 +671,111 @@ fn upstream_cli_flag_compatibility_ext_dotted_and_positive_booleans() {
     assert!(stdout.contains("Circular Dependencies"));
     assert!(!stdout.contains("Warnings"));
 }
+
+#[test]
+fn upstream_overlapping_cycles_entry_order_and_determinism() {
+    let fixture = repo_root().join("fixtures/overlapping-cycles");
+    let fixture_str = fixture.to_string_lossy().to_string();
+
+    // Entry b.ts -> matches upstream dpdm 3.14 / 4.3 / 5.0 (3 cycles rooted at b.ts)
+    let (_, json_b) = run_dpdm_json(
+        &[
+            "--cwd",
+            &fixture_str,
+            "--no-tree",
+            "--no-warning",
+            "--no-progress",
+            "./b.ts",
+        ],
+        &repo_root(),
+        "overlapping_b",
+    );
+    assert_eq!(
+        json_b["circulars"],
+        serde_json::json!([
+            ["b.ts", "c.ts", "a.ts"],
+            ["c.ts", "a.ts"],
+            ["b.ts", "c.ts"],
+        ])
+    );
+
+    // Entry a.ts -> matches upstream dpdm 3.14 / 4.3 / 5.0 (2 cycles rooted at a.ts)
+    let (_, json_a) = run_dpdm_json(
+        &[
+            "--cwd",
+            &fixture_str,
+            "--no-tree",
+            "--no-warning",
+            "--no-progress",
+            "./a.ts",
+        ],
+        &repo_root(),
+        "overlapping_a",
+    );
+    assert_eq!(
+        json_a["circulars"],
+        serde_json::json!([
+            ["a.ts", "b.ts", "c.ts"],
+            ["b.ts", "c.ts"],
+        ])
+    );
+
+    // Entry c.ts -> matches upstream dpdm 3.14 / 4.3 / 5.0 (2 cycles rooted at c.ts)
+    let (_, json_c) = run_dpdm_json(
+        &[
+            "--cwd",
+            &fixture_str,
+            "--no-tree",
+            "--no-warning",
+            "--no-progress",
+            "./c.ts",
+        ],
+        &repo_root(),
+        "overlapping_c",
+    );
+    assert_eq!(
+        json_c["circulars"],
+        serde_json::json!([
+            ["c.ts", "a.ts", "b.ts"],
+            ["c.ts", "a.ts"],
+        ])
+    );
+
+    // Explicit multi-entry order is preserved (`b.ts a.ts` starts at `b.ts` -> 3 cycles)
+    let (_, json_ba) = run_dpdm_json(
+        &[
+            "--cwd",
+            &fixture_str,
+            "--no-tree",
+            "--no-warning",
+            "--no-progress",
+            "./b.ts",
+            "./a.ts",
+        ],
+        &repo_root(),
+        "overlapping_ba",
+    );
+    assert_eq!(json_ba["circulars"], json_b["circulars"]);
+
+    // Multi-file glob is strictly deterministic across repeated runs
+    let expected_glob_circulars = serde_json::json!([
+        ["a.ts", "b.ts", "c.ts"],
+        ["b.ts", "c.ts"],
+    ]);
+    for run in 0..5 {
+        let (_, json_glob) = run_dpdm_json(
+            &[
+                "--cwd",
+                &fixture_str,
+                "--no-tree",
+                "--no-warning",
+                "--no-progress",
+                "./*.ts",
+            ],
+            &repo_root(),
+            &format!("overlapping_glob_{run}"),
+        );
+        assert_eq!(json_glob["entries"], serde_json::json!(["a.ts", "b.ts", "c.ts"]));
+        assert_eq!(json_glob["circulars"], expected_glob_circulars);
+    }
+}

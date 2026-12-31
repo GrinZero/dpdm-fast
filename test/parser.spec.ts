@@ -553,10 +553,121 @@ describe('parser', () => {
         'gen-test/tests/fixture.ts',
       ]);
       expect(parseCircular(tree)).toEqual([
-        ['gen-test/tests/fixture.ts', 'src/tests/a.ts'],
+        ['src/tests/a.ts', 'gen-test/tests/fixture.ts'],
       ]);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('should not treat typeof import() type queries as runtime dynamic imports with or without transform', async () => {
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'dpdm-typeof-import-'),
+    );
+    try {
+      // 1. Type-query only (issue #31 repro)
+      fs.writeFileSync(
+        path.join(tmpDir, 'handler.ts'),
+        "export interface Options { store?: typeof import('./store').store }\nexport const key = 1;\n",
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'store.ts'),
+        "import { key } from './handler';\nexport const store = { key };\n",
+      );
+
+      for (const transform of [false, true]) {
+        const tree = await parseDependencyTree('store.ts', {
+          cwd: tmpDir,
+          transform,
+        });
+        expect(tree['handler.ts']).toEqual([]);
+        expect(parseCircular(tree)).toEqual([]);
+      }
+
+      // 2. Expression-level dynamic import + type query in the same file
+      fs.writeFileSync(
+        path.join(tmpDir, 'mixed.ts'),
+        [
+          "export interface Options { store?: typeof import('./store').store }",
+          'export const key = 1;',
+          "export const loadRuntime = () => import('./runtime');",
+          '',
+        ].join('\n'),
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'runtime.ts'),
+        "import { key } from './mixed';\nexport const runtime = { key };\n",
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'store-mixed.ts'),
+        "import { key } from './mixed';\nexport const store = { key };\n",
+      );
+
+      for (const transform of [false, true]) {
+        const tree = await parseDependencyTree('store-mixed.ts', {
+          cwd: tmpDir,
+          transform,
+        });
+        expect(tree['mixed.ts']).toEqual([
+          {
+            issuer: 'mixed.ts',
+            request: './runtime',
+            kind: DependencyKind.DynamicImport,
+            id: 'runtime.ts',
+          },
+        ]);
+        expect(parseCircular(tree)).toEqual([['mixed.ts', 'runtime.ts']]);
+        expect(parseCircular(tree, true)).toEqual([]);
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('should root tree key order at entries for overlapping cycles and stay deterministic on globs', async () => {
+    const overlappingFixture = path.join(
+      __dirname,
+      '../fixtures/overlapping-cycles',
+    );
+
+    const treeB = await parseDependencyTree('b.ts', {
+      cwd: overlappingFixture,
+    });
+    expect(Object.keys(treeB)).toEqual(['b.ts', 'c.ts', 'a.ts']);
+    expect(parseCircular(treeB)).toEqual([
+      ['b.ts', 'c.ts', 'a.ts'],
+      ['c.ts', 'a.ts'],
+      ['b.ts', 'c.ts'],
+    ]);
+
+    const treeA = await parseDependencyTree('a.ts', {
+      cwd: overlappingFixture,
+    });
+    expect(Object.keys(treeA)).toEqual(['a.ts', 'b.ts', 'c.ts']);
+    expect(parseCircular(treeA)).toEqual([
+      ['a.ts', 'b.ts', 'c.ts'],
+      ['b.ts', 'c.ts'],
+    ]);
+
+    const treeC = await parseDependencyTree('c.ts', {
+      cwd: overlappingFixture,
+    });
+    expect(Object.keys(treeC)).toEqual(['c.ts', 'a.ts', 'b.ts']);
+    expect(parseCircular(treeC)).toEqual([
+      ['c.ts', 'a.ts', 'b.ts'],
+      ['c.ts', 'a.ts'],
+    ]);
+
+    // Multi-file glob is deterministic across repeated runs
+    for (let i = 0; i < 5; i++) {
+      const globTree = await parseDependencyTree('*.ts', {
+        cwd: overlappingFixture,
+      });
+      expect(Object.keys(globTree)).toEqual(['a.ts', 'b.ts', 'c.ts']);
+      expect(parseCircular(globTree)).toEqual([
+        ['a.ts', 'b.ts', 'c.ts'],
+        ['b.ts', 'c.ts'],
+      ]);
     }
   });
 });

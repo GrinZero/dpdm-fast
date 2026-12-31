@@ -36,6 +36,14 @@
 - Fast: powered by `Rust`, a zero-copy SIMD JS/TS/TSX scanner, directory-cached module resolution, and a lock-free upstream-aligned progress spinner (enabled automatically in interactive TTYs outside CI; pass `--no-progress` to disable).
 - Stable output: deterministic dependency analysis for TypeScript and JavaScript projects.
 
+### Cycle Detection Parity & Determinism
+
+`dpdm-fast` implements the same single-visit DFS back-edge algorithm as upstream `dpdm`'s `parseCircular`:
+
+- **Exact `parseCircular(tree)` parity**: Given an identical ordered `DependencyTree`, `dpdm-fast` reports the exact same cycles, count, rotation, and order as upstream `dpdm`.
+- **Entry-rooted traversal**: CLI and `parseDependencyTree` runs root traversal at the resolved `entries` (in argument order, with glob matches sorted lexicographically) followed by deterministic source-order DFS discovery, matching upstream `dpdm` on single-entry and explicit-entry graphs.
+- **Deterministic counts for CI**: Because single-visit DFS back-edge counts inside a multi-cycle SCC depend on node visit order (and upstream `dpdm` populates multi-file glob trees via concurrent `Promise.all` + `glob` order, which can vary across `dpdm` versions and runs), raw cycle counts on multi-file globs with overlapping cycles are not a cross-tool invariant. `dpdm-fast` guarantees identical local edges, strongly connected components (SCCs), cycle presence (`--exit-code circular:N`), and 100% deterministic cycle counts/lists across repeated runs, platforms, and filesystems.
+
 ## Install
 
 `dpdm-fast` ships **zero runtime npm dependencies**, **zero `postinstall` scripts**, and per-platform native `optionalDependencies` (`dpdm-fast-<os>-<arch>`), so your package manager downloads **only** the single prebuilt binary for your machine (~1.2 MB compressed).
@@ -277,9 +285,7 @@ import {
   prettyCircular,
 } from 'dpdm-fast';
 
-parseDependencyTree('./index', {
-  /* options, see below */
-}).then((tree) => {
+parseDependencyTree('./index', {/* options, see below */}).then((tree) => {
   const circulars = parseCircular(tree);
   console.log(prettyCircular(circulars));
 });
@@ -351,7 +357,10 @@ parseDependencyTree('./index', {
 
    // the parse tree result, key is file id, value is its dependencies
    // if file is ignored, it will be null
-   export type DependencyTree = Record<string, ReadonlyArray<Dependency> | null>;
+   export type DependencyTree = Record<
+     string,
+     ReadonlyArray<Dependency> | null
+   >;
    ```
 
 2. `groupDependencyTreeByPackage(tree, context)`: group dependencies by nearest `package.json`
