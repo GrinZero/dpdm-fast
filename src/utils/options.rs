@@ -122,15 +122,13 @@ pub fn try_normalize_options(options: Option<ParseOptions>) -> Result<ParseOptio
         let ts_path = if Path::new(raw_ts).is_absolute() {
             PathBuf::from(raw_ts)
         } else {
-            join_paths(&[cwd_canonical.as_path(), Path::new(raw_ts)])
+            cwd_canonical.join(raw_ts)
         };
         if !ts_path.is_file() {
             return Err(format!("specified tsconfig \"{}\" is not a file", raw_ts));
         }
-        let ts_canonical = crate::utils::path::strip_windows_verbatim(
-            fs::canonicalize(&ts_path).unwrap_or(ts_path),
-        );
-        new_options.tsconfig = Some(ts_canonical.to_string_lossy().into_owned());
+        let ts_resolved = crate::utils::path::canonicalize_parent_preserve_leaf(&ts_path);
+        new_options.tsconfig = Some(ts_resolved.to_string_lossy().into_owned());
     }
 
     Ok(new_options)

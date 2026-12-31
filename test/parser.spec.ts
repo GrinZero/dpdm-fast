@@ -401,4 +401,162 @@ describe('parser', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('should expand inherited tsconfig ${configDir} paths against the leaf config and detect cycles', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dpdm-configdir-'));
+    try {
+      fs.mkdirSync(path.join(tmpDir, 'base', 'src'), { recursive: true });
+      fs.mkdirSync(path.join(tmpDir, 'app', 'src'), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpDir, 'base', 'base.json'),
+        JSON.stringify({
+          compilerOptions: {
+            paths: { '@local/*': ['${configDir}/src/*'] },
+          },
+        }),
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'app', 'tsconfig.json'),
+        JSON.stringify({
+          extends: '../base/base.json',
+          include: ['src/**/*.ts'],
+        }),
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'app', 'src', 'a.ts'),
+        "import { b } from '@local/b';\nexport const a = b;\n",
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'app', 'src', 'b.ts'),
+        "import './a';\nexport const b = 1;\n",
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'base', 'src', 'b.ts'),
+        "export const b = 'wrong root';\n",
+      );
+
+      const tree = await parseDependencyTree('app/src/a.ts', {
+        cwd: tmpDir,
+        tsconfig: 'app/tsconfig.json',
+      });
+
+      expect(tree['app/src/a.ts']?.map((d) => d.id)).toEqual(['app/src/b.ts']);
+      expect(tree['base/src/b.ts']).toBeUndefined();
+      expect(parseCircular(tree)).toEqual([['app/src/a.ts', 'app/src/b.ts']]);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('should isolate rootDirs by referenced project ownership when sharing a source root and match project TypeScript version for types@ exports', async () => {
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'dpdm-rootdirs-types-ver-'),
+    );
+    try {
+      // 1. Shared `src` rootDirs distinguished by `include`
+      fs.mkdirSync(path.join(tmpDir, 'src/app'), { recursive: true });
+      fs.mkdirSync(path.join(tmpDir, 'src/tests'), { recursive: true });
+      fs.mkdirSync(path.join(tmpDir, 'gen-app/app'), { recursive: true });
+      fs.mkdirSync(path.join(tmpDir, 'gen-test/tests'), { recursive: true });
+      fs.mkdirSync(path.join(tmpDir, 'node_modules/cfg'), { recursive: true });
+      fs.mkdirSync(path.join(tmpDir, 'node_modules/typescript'), {
+        recursive: true,
+      });
+
+      fs.writeFileSync(
+        path.join(tmpDir, 'node_modules/typescript/package.json'),
+        JSON.stringify({ name: 'typescript', version: '5.9.3' }),
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'node_modules/cfg/package.json'),
+        JSON.stringify({
+          name: 'cfg',
+          exports: {
+            '.': {
+              'types@>=5.9.2': './modern.json',
+              default: './legacy.json',
+            },
+          },
+        }),
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'node_modules/cfg/modern.json'),
+        JSON.stringify({
+          compilerOptions: {
+            paths: { '@modern/*': ['${configDir}/src/app/*'] },
+          },
+        }),
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'node_modules/cfg/legacy.json'),
+        JSON.stringify({}),
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'tsconfig.json'),
+        JSON.stringify({
+          files: [],
+          references: [
+            { path: './tsconfig.app.json' },
+            { path: './tsconfig.test.json' },
+          ],
+        }),
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'tsconfig.app.json'),
+        JSON.stringify({
+          extends: 'cfg',
+          include: ['src/app'],
+          compilerOptions: { rootDirs: ['src', 'gen-app'] },
+        }),
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'tsconfig.test.json'),
+        JSON.stringify({
+          include: ['src/tests'],
+          compilerOptions: { rootDirs: ['src', 'gen-test'] },
+        }),
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'src/app/a.ts'),
+        "import { f } from './fixture';\nimport { h } from '@modern/helper';\nexport const a = [f, h];\n",
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'src/app/helper.ts'),
+        'export const h = 1;\n',
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'gen-app/app/fixture.ts'),
+        "export const f = 'app';\n",
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'src/tests/a.ts'),
+        "import { f } from './fixture';\nexport const t = f;\n",
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'gen-test/tests/fixture.ts'),
+        "import './a';\nexport const f = 'test';\n",
+      );
+
+      const tree = await parseDependencyTree(
+        ['src/app/a.ts', 'src/tests/a.ts'],
+        {
+          cwd: tmpDir,
+          tsconfig: 'tsconfig.json',
+        },
+      );
+
+      expect(tree['src/app/a.ts']?.map((d) => d.id)).toEqual([
+        'gen-app/app/fixture.ts',
+        'src/app/helper.ts',
+      ]);
+      expect(tree['src/tests/a.ts']?.map((d) => d.id)).toEqual([
+        'gen-test/tests/fixture.ts',
+      ]);
+      expect(parseCircular(tree)).toEqual([
+        ['gen-test/tests/fixture.ts', 'src/tests/a.ts'],
+      ]);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

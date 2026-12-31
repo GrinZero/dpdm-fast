@@ -374,16 +374,30 @@ impl CrawlContext {
     fn resolve_and_register(
         &self,
         dir_ctx: &DirResolveCtx,
+        importer_file: &Path,
         request: &str,
         new_tasks: &mut Vec<FileTask>,
     ) -> Option<String> {
-        if let Some(cached) = dir_ctx.registered_short_cache.get(request) {
-            return cached.value().clone();
+        let bypass_dir_cache = request.starts_with('.')
+            && dir_ctx
+                .ts_project
+                .as_ref()
+                .is_some_and(|p| p.has_file_scoped_root_dirs());
+
+        if !bypass_dir_cache {
+            if let Some(cached) = dir_ctx.registered_short_cache.get(request) {
+                return cached.value().clone();
+            }
         }
 
         let resolved_short = self
             .resolver
-            .resolve_in_ctx_uncached(dir_ctx, request, &self.options.extensions)
+            .resolve_in_ctx_for_file(
+                dir_ctx,
+                Some(importer_file),
+                request,
+                &self.options.extensions,
+            )
             .map(|dep_canon| {
                 let (dep_short, maybe_task) = self.register_node(&dep_canon);
                 if let Some(t) = maybe_task {
@@ -392,9 +406,11 @@ impl CrawlContext {
                 dep_short
             });
 
-        dir_ctx
-            .registered_short_cache
-            .insert(request.to_string(), resolved_short.clone());
+        if !bypass_dir_cache {
+            dir_ctx
+                .registered_short_cache
+                .insert(request.to_string(), resolved_short.clone());
+        }
         resolved_short
     }
 
@@ -476,11 +492,13 @@ impl CrawlContext {
                         } else {
                             None
                         };
+                        let importer_path = Path::new(&id);
                         let dir_ctx = ws.dir_cache.get(&self.resolver, parent_dir);
                         collected_deps.reserve(raw_deps.len());
                         for raw in raw_deps {
                             let resolved_short = self.resolve_and_register(
                                 &dir_ctx,
+                                importer_path,
                                 raw.request.as_ref(),
                                 &mut new_tasks,
                             );
@@ -531,10 +549,16 @@ impl CrawlContext {
                     } else {
                         None
                     };
+                    let importer_path = Path::new(&id);
                     let dir_ctx = ws.dir_cache.get(&self.resolver, parent_dir);
                     for dep in &mut swc_deps {
                         dep.issuer = short_id.clone();
-                        dep.id = self.resolve_and_register(&dir_ctx, &dep.request, &mut new_tasks);
+                        dep.id = self.resolve_and_register(
+                            &dir_ctx,
+                            importer_path,
+                            &dep.request,
+                            &mut new_tasks,
+                        );
                     }
                     if let Some(t) = t_res {
                         self.stat_resolve_ns
@@ -604,9 +628,10 @@ pub fn try_parse_dependency_tree_sync(
     let cwd_path = PathBuf::from(&options.cwd);
 
     let fs_cache = Arc::new(FsCache::new());
-    let tsconfig_resolver = Arc::new(TsConfigResolver::with_fs_cache(
+    let tsconfig_resolver = Arc::new(TsConfigResolver::with_fs_cache_and_cwd(
         options.tsconfig.as_ref().map(PathBuf::from),
         Arc::clone(&fs_cache),
+        Some(cwd_path.clone()),
     ));
     let resolver = FastResolver::new(Arc::clone(&fs_cache), Some(Arc::clone(&tsconfig_resolver)));
 
