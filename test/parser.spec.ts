@@ -401,4 +401,50 @@ describe('parser', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('should expand inherited tsconfig ${configDir} paths against the leaf config and detect cycles', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dpdm-configdir-'));
+    try {
+      fs.mkdirSync(path.join(tmpDir, 'base', 'src'), { recursive: true });
+      fs.mkdirSync(path.join(tmpDir, 'app', 'src'), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpDir, 'base', 'base.json'),
+        JSON.stringify({
+          compilerOptions: {
+            paths: { '@local/*': ['${configDir}/src/*'] },
+          },
+        }),
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'app', 'tsconfig.json'),
+        JSON.stringify({
+          extends: '../base/base.json',
+          include: ['src/**/*.ts'],
+        }),
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'app', 'src', 'a.ts'),
+        "import { b } from '@local/b';\nexport const a = b;\n",
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'app', 'src', 'b.ts'),
+        "import './a';\nexport const b = 1;\n",
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'base', 'src', 'b.ts'),
+        "export const b = 'wrong root';\n",
+      );
+
+      const tree = await parseDependencyTree('app/src/a.ts', {
+        cwd: tmpDir,
+        tsconfig: 'app/tsconfig.json',
+      });
+
+      expect(tree['app/src/a.ts']?.map((d) => d.id)).toEqual(['app/src/b.ts']);
+      expect(tree['base/src/b.ts']).toBeUndefined();
+      expect(parseCircular(tree)).toEqual([['app/src/a.ts', 'app/src/b.ts']]);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

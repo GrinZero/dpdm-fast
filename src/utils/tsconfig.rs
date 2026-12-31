@@ -4,11 +4,162 @@ use crate::utils::json::strip_jsonc_comments;
 use crate::utils::path::{fast_join_path, join_paths};
 use dashmap::DashMap;
 use rustc_hash::{FxBuildHasher, FxHashMap};
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashSet;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+const CONFIG_DIR_TOKEN: &str = "${configDir}";
+
+#[inline]
+fn starts_with_config_dir(value: &str) -> bool {
+    value.starts_with(CONFIG_DIR_TOKEN)
+}
+
+#[inline]
+fn normalize_tsconfig_rel(raw: &str) -> String {
+    #[cfg(windows)]
+    {
+        if raw.starts_with(r"\\") {
+            return raw.to_string();
+        }
+    }
+    if raw.as_bytes().contains(&b'\\') {
+        raw.replace('\\', "/")
+    } else {
+        raw.to_string()
+    }
+}
+
+fn join_dir_and_raw_suffix(dir: &Path, suffix: &str) -> String {
+    let base = dir.to_string_lossy();
+    if base.ends_with('/') || (cfg!(windows) && base.ends_with('\\')) {
+        format!("{}{}", base, suffix)
+    } else {
+        format!("{}{}{}", base, std::path::MAIN_SEPARATOR, suffix)
+    }
+}
+
+/// Join a normalized relative path/pattern (which may contain `*` wildcards) onto `base`.
+/// Resolves `..` segments strictly before the segment containing `*` so any `..` after `*`
+/// is preserved until wildcard substitution runs.
+fn join_pattern_target(base: &Path, normalized_rel: &str) -> String {
+    let trimmed = normalized_rel.trim_start_matches('/');
+    if trimmed.is_empty() {
+        return join_paths(&[base]).to_string_lossy().into_owned();
+    }
+    if let Some(star_pos) = trimmed.find('*') {
+        if let Some(slash_pos) = trimmed[..star_pos].rfind('/') {
+            let prefix_dir = fast_join_path(base, &trimmed[..slash_pos]);
+            let suffix = &trimmed[slash_pos + 1..];
+            return join_dir_and_raw_suffix(&prefix_dir, suffix);
+        }
+        let clean_base = join_paths(&[base]);
+        return join_dir_and_raw_suffix(&clean_base, trimmed);
+    }
+    fast_join_path(base, trimmed).to_string_lossy().into_owned()
+}
+
+#[inline]
+fn trim_trailing_slash(s: &str) -> &str {
+    if s.is_empty() {
+        return "";
+    }
+    if s == "/" {
+        return s;
+    }
+    let trimmed = s.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "/";
+    }
+    // Keep Windows drive root (`C:/`) absolute without slicing bare drive prefixes like `C:`.
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        if s.len() >= 3 && s.as_bytes()[2] == b'/' {
+            return &s[..3];
+        }
+        return trimmed;
+    }
+    trimmed
+}
+
+/// Expand a `${configDir}`-prefixed tsconfig path against `leaf_config_dir`.
+/// Aligns with TypeScript 5.5+: `getNormalizedAbsolutePath(value.replace("${configDir}", "./"), configDir)`.
+fn expand_config_dir_path(raw: &str, leaf_config_dir: &Path) -> PathBuf {
+    debug_assert!(starts_with_config_dir(raw));
+    let rest = &raw[CONFIG_DIR_TOKEN.len()..];
+    let normalized = normalize_tsconfig_rel(rest);
+    let trimmed = normalized.trim_matches('/');
+    if trimmed.is_empty() {
+        join_paths(&[leaf_config_dir])
+    } else {
+        fast_join_path(leaf_config_dir, trimmed)
+    }
+}
+
+#[derive(Clone, Debug)]
+enum TsConfigPathValue {
+    /// Already resolved relative to the tsconfig file that defined it (or absolute).
+    Resolved(PathBuf),
+    /// Starts with `${configDir}`; expanded against the leaf tsconfig directory on finalization.
+    ConfigDirTemplate(String),
+}
+
+impl TsConfigPathValue {
+    fn from_raw(raw: &str, defining_dir: &Path) -> Self {
+        if starts_with_config_dir(raw) {
+            Self::ConfigDirTemplate(raw.to_string())
+        } else {
+            let norm = normalize_tsconfig_rel(raw);
+            let clean = trim_trailing_slash(&norm);
+            Self::Resolved(fast_join_path(defining_dir, clean))
+        }
+    }
+
+    fn resolve(&self, leaf_dir: &Path) -> PathBuf {
+        match self {
+            Self::Resolved(p) => p.clone(),
+            Self::ConfigDirTemplate(raw) => expand_config_dir_path(raw, leaf_dir),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+enum InheritedOption<T> {
+    #[default]
+    Unset,
+    Cleared,
+    Set(T),
+}
+
+impl<T> InheritedOption<T> {
+    fn apply_override(&mut self, incoming: Self) {
+        match incoming {
+            Self::Unset => {}
+            other => *self = other,
+        }
+    }
+
+    fn into_option(self) -> Option<T> {
+        match self {
+            Self::Set(v) => Some(v),
+            Self::Unset | Self::Cleared => None,
+        }
+    }
+}
+
+type RawPathsEntries = Vec<(String, Vec<String>)>;
+
+#[derive(Clone, Debug)]
+struct RawPathsTable {
+    entries: RawPathsEntries,
+    /// Directory of the tsconfig file that declared this `paths` table (`pathsBasePath`).
+    origin_dir: PathBuf,
+}
 
 #[derive(Clone)]
 pub struct TsConfigProject {
@@ -18,7 +169,13 @@ pub struct TsConfigProject {
     pub paths: Vec<(String, Vec<String>)>,
     pub compiled_paths: Vec<(CompiledAliasPattern, Vec<CompiledAliasTarget>)>,
     pub alias_root_path: PathBuf,
-    pub has_dot_alias: bool,
+    pub root_dirs: Vec<PathBuf>,
+    pub out_dir: Option<PathBuf>,
+    pub declaration_dir: Option<PathBuf>,
+    pub out_file: Option<PathBuf>,
+    pub files: Option<Vec<PathBuf>>,
+    pub include: Option<Vec<PathBuf>>,
+    pub exclude: Option<Vec<PathBuf>>,
     pub has_wildcard_start_alias: bool,
     pub alias_first_byte_mask: [bool; 128],
 }
@@ -29,8 +186,26 @@ impl std::fmt::Debug for TsConfigProject {
             .field("dir", &self.dir)
             .field("base_url", &self.base_url)
             .field("paths", &self.paths)
+            .field("root_dirs", &self.root_dirs)
+            .field("out_dir", &self.out_dir)
+            .field("declaration_dir", &self.declaration_dir)
+            .field("out_file", &self.out_file)
+            .field("files", &self.files)
+            .field("include", &self.include)
+            .field("exclude", &self.exclude)
             .finish()
     }
+}
+
+#[derive(Clone, Default)]
+struct ProjectExtraFields {
+    root_dirs: Vec<PathBuf>,
+    out_dir: Option<PathBuf>,
+    declaration_dir: Option<PathBuf>,
+    out_file: Option<PathBuf>,
+    files: Option<Vec<PathBuf>>,
+    include: Option<Vec<PathBuf>>,
+    exclude: Option<Vec<PathBuf>>,
 }
 
 impl TsConfigProject {
@@ -38,6 +213,7 @@ impl TsConfigProject {
         dir: PathBuf,
         base_url: Option<PathBuf>,
         paths: Vec<(String, Vec<String>)>,
+        extra: ProjectExtraFields,
         fs_cache: Option<&FsCache>,
     ) -> Self {
         let alias_root_path = base_url.clone().unwrap_or_else(|| dir.clone());
@@ -45,15 +221,11 @@ impl TsConfigProject {
             .as_ref()
             .and_then(|bu| fs_cache.and_then(|fc| fc.get_dir(bu)));
         let mut compiled_paths = Vec::with_capacity(paths.len());
-        let mut has_dot_alias = false;
         let mut has_wildcard_start_alias = false;
         let mut alias_first_byte_mask = [false; 128];
 
         for (pattern, targets) in &paths {
             let compiled_pat = CompiledAliasPattern::compile(pattern);
-            if compiled_pat.can_match_dot_relative() {
-                has_dot_alias = true;
-            }
             match &compiled_pat {
                 CompiledAliasPattern::Exact(s) => {
                     if let Some(&b) = s.as_bytes().first() {
@@ -88,22 +260,17 @@ impl TsConfigProject {
             compiled_paths.push((compiled_pat, compiled_targets));
         }
 
-        // Sort compiled_paths to match TypeScript's `matchPatternOrExact` precedence:
-        // 1. Exact matches (no `*`) always take priority over wildcard patterns
-        // 2. Wildcard patterns sorted by longest static prefix descending, then longest suffix descending
+        // Stable sort matching TypeScript's `matchPatternOrExact`:
+        // 1. Exact matches (no `*`) beat wildcard patterns
+        // 2. Wildcard patterns sorted by longest static prefix descending; equal prefix lengths
+        //    keep JSON declaration order
         // 3. Multi-wildcard regex patterns last
         compiled_paths.sort_by_key(|(pat, _)| match pat {
-            CompiledAliasPattern::Exact(_) => {
-                (0u8, std::cmp::Reverse(0usize), std::cmp::Reverse(0usize))
+            CompiledAliasPattern::Exact(_) => (0u8, std::cmp::Reverse(0usize)),
+            CompiledAliasPattern::PrefixSuffix { prefix, .. } => {
+                (1u8, std::cmp::Reverse(prefix.len()))
             }
-            CompiledAliasPattern::PrefixSuffix { prefix, suffix } => (
-                1u8,
-                std::cmp::Reverse(prefix.len()),
-                std::cmp::Reverse(suffix.len()),
-            ),
-            CompiledAliasPattern::MultiWildcard(_) => {
-                (2u8, std::cmp::Reverse(0usize), std::cmp::Reverse(0usize))
-            }
+            CompiledAliasPattern::MultiWildcard(_) => (2u8, std::cmp::Reverse(0usize)),
         });
 
         Self {
@@ -113,7 +280,13 @@ impl TsConfigProject {
             paths,
             compiled_paths,
             alias_root_path,
-            has_dot_alias,
+            root_dirs: extra.root_dirs,
+            out_dir: extra.out_dir,
+            declaration_dir: extra.declaration_dir,
+            out_file: extra.out_file,
+            files: extra.files,
+            include: extra.include,
+            exclude: extra.exclude,
             has_wildcard_start_alias,
             alias_first_byte_mask,
         }
@@ -122,6 +295,64 @@ impl TsConfigProject {
     #[inline]
     pub fn alias_root(&self) -> &Path {
         &self.alias_root_path
+    }
+
+    /// Find the longest `rootDirs` entry matching `candidate` on a directory boundary.
+    /// When `candidate == root_dir` (empty suffix), only matches if the original request ended
+    /// with a path separator (e.g. `./`, not `.` or `../src`), matching TypeScript's `rootDirs`.
+    #[inline]
+    pub fn longest_root_dir_match<'a>(
+        &self,
+        candidate: &'a Path,
+        request_trailing_sep: bool,
+    ) -> Option<(usize, &'a Path)> {
+        let mut best: Option<(usize, usize, &'a Path)> = None;
+        for (idx, root_dir) in self.root_dirs.iter().enumerate() {
+            if let Ok(suffix) = candidate.strip_prefix(root_dir) {
+                if suffix.as_os_str().is_empty() && !request_trailing_sep {
+                    continue;
+                }
+                let len = root_dir.as_os_str().len();
+                if best.map_or(true, |(_, best_len, _)| len > best_len) {
+                    best = Some((idx, len, suffix));
+                }
+            }
+        }
+        best.map(|(idx, _, suffix)| (idx, suffix))
+    }
+
+    /// Build fallback candidate paths in other `rootDirs` entries for an unresolved relative import.
+    pub fn root_dir_candidates(&self, candidate: &Path, request_trailing_sep: bool) -> Vec<String> {
+        let Some((matched_idx, suffix)) =
+            self.longest_root_dir_match(candidate, request_trailing_sep)
+        else {
+            return Vec::new();
+        };
+        let suffix_empty = suffix.as_os_str().is_empty();
+        let mut out = Vec::with_capacity(self.root_dirs.len().saturating_sub(1));
+        for (idx, root_dir) in self.root_dirs.iter().enumerate() {
+            if idx == matched_idx {
+                continue;
+            }
+            if suffix_empty {
+                let mut s = root_dir.to_string_lossy().into_owned();
+                if !s.ends_with('/') && !(cfg!(windows) && s.ends_with('\\')) {
+                    s.push('/');
+                }
+                out.push(s);
+            } else {
+                let alt = root_dir.join(suffix);
+                let mut s = alt.to_string_lossy().into_owned();
+                if request_trailing_sep
+                    && !s.ends_with('/')
+                    && !(cfg!(windows) && s.ends_with('\\'))
+                {
+                    s.push('/');
+                }
+                out.push(s);
+            }
+        }
+        out
     }
 
     #[inline]
@@ -234,26 +465,42 @@ impl TsConfigResolver {
                         .find(|p| !p.paths.is_empty() || p.base_url.is_some())
                         .unwrap_or(matching[0]);
                     let mut merged_paths = anchor.paths.clone();
+                    let mut merged_root_dirs = anchor.root_dirs.clone();
                     for proj in &matching {
                         if std::ptr::eq(Arc::as_ptr(proj), Arc::as_ptr(anchor)) {
                             continue;
                         }
-                        if proj.alias_root_path != anchor.alias_root_path {
-                            continue;
+                        if proj.alias_root_path == anchor.alias_root_path {
+                            for (k, v) in &proj.paths {
+                                if !merged_paths.iter().any(|(ek, _)| ek == k) {
+                                    merged_paths.push((k.clone(), v.clone()));
+                                }
+                            }
                         }
-                        for (k, v) in &proj.paths {
-                            if !merged_paths.iter().any(|(ek, _)| ek == k) {
-                                merged_paths.push((k.clone(), v.clone()));
+                        for rd in &proj.root_dirs {
+                            if !merged_root_dirs.contains(rd) {
+                                merged_root_dirs.push(rd.clone());
                             }
                         }
                     }
-                    if merged_paths.len() == anchor.paths.len() {
+                    if merged_paths.len() == anchor.paths.len()
+                        && merged_root_dirs.len() == anchor.root_dirs.len()
+                    {
                         Arc::clone(anchor)
                     } else {
                         Arc::new(TsConfigProject::from_raw(
                             anchor.dir.clone(),
                             anchor.base_url.clone(),
                             merged_paths,
+                            ProjectExtraFields {
+                                root_dirs: merged_root_dirs,
+                                out_dir: anchor.out_dir.clone(),
+                                declaration_dir: anchor.declaration_dir.clone(),
+                                out_file: anchor.out_file.clone(),
+                                files: anchor.files.clone(),
+                                include: anchor.include.clone(),
+                                exclude: anchor.exclude.clone(),
+                            },
                             Some(&self.fs_cache),
                         ))
                     }
@@ -314,14 +561,631 @@ impl TsConfigResolver {
     }
 }
 
-fn read_tsconfig_json(tsconfig_path: &Path) -> Option<Value> {
+#[derive(Clone, Default)]
+struct RawCompilerOptionsDoc {
+    base_url: InheritedOption<String>,
+    paths: InheritedOption<RawPathsEntries>,
+    root_dirs: InheritedOption<Vec<String>>,
+    out_dir: InheritedOption<String>,
+    declaration_dir: InheritedOption<String>,
+    out_file: InheritedOption<String>,
+}
+
+#[derive(Clone, Default)]
+struct RawTsConfigDoc {
+    extends: Vec<String>,
+    references: Vec<String>,
+    compiler_options: RawCompilerOptionsDoc,
+    files: InheritedOption<Vec<String>>,
+    include: InheritedOption<Vec<String>>,
+    exclude: InheritedOption<Vec<String>>,
+}
+
+fn deserialize_tri_state_string<'de, D>(
+    deserializer: D,
+) -> Result<InheritedOption<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    Ok(if val.is_null() {
+        InheritedOption::Cleared
+    } else if let Some(s) = val.as_str() {
+        InheritedOption::Set(s.to_string())
+    } else {
+        InheritedOption::Unset
+    })
+}
+
+fn deserialize_tri_state_string_list<'de, D>(
+    deserializer: D,
+) -> Result<InheritedOption<Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    Ok(if val.is_null() {
+        InheritedOption::Cleared
+    } else if let Some(arr) = val.as_array() {
+        let items = arr
+            .iter()
+            .filter_map(|item| item.as_str().map(String::from))
+            .collect();
+        InheritedOption::Set(items)
+    } else {
+        InheritedOption::Unset
+    })
+}
+
+fn deserialize_tri_state_paths<'de, D>(
+    deserializer: D,
+) -> Result<InheritedOption<RawPathsEntries>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct PathsVisitor;
+
+    impl<'de> Visitor<'de> for PathsVisitor {
+        type Value = InheritedOption<RawPathsEntries>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("null or a paths mapping object")
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(InheritedOption::Cleared)
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            // Preserve exact JSON declaration order (serde_json::Map defaults to BTreeMap).
+            let mut entries: Vec<(String, Vec<String>)> = Vec::new();
+            while let Some((key, raw_val)) = map.next_entry::<String, Value>()? {
+                if let Some(arr) = raw_val.as_array() {
+                    let targets: Vec<String> = arr
+                        .iter()
+                        .filter_map(|item| item.as_str().map(String::from))
+                        .collect();
+                    if let Some(existing) = entries.iter_mut().find(|(k, _)| *k == key) {
+                        existing.1 = targets;
+                    } else {
+                        entries.push((key, targets));
+                    }
+                }
+            }
+            Ok(InheritedOption::Set(entries))
+        }
+
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(InheritedOption::Unset)
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(InheritedOption::Unset)
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(InheritedOption::Unset)
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(InheritedOption::Unset)
+        }
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(InheritedOption::Unset)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+            Ok(InheritedOption::Unset)
+        }
+    }
+
+    deserializer.deserialize_any(PathsVisitor)
+}
+
+impl<'de> Deserialize<'de> for RawCompilerOptionsDoc {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct CoVisitor;
+
+        impl<'de> Visitor<'de> for CoVisitor {
+            type Value = RawCompilerOptionsDoc;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("compilerOptions object")
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawCompilerOptionsDoc::default())
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut doc = RawCompilerOptionsDoc::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "baseUrl" => {
+                            doc.base_url = map.next_value_seed(TriStateStringSeed)?;
+                        }
+                        "paths" => {
+                            doc.paths = map.next_value_seed(TriStatePathsSeed)?;
+                        }
+                        "rootDirs" => {
+                            doc.root_dirs = map.next_value_seed(TriStateStringListSeed)?;
+                        }
+                        "outDir" => {
+                            doc.out_dir = map.next_value_seed(TriStateStringSeed)?;
+                        }
+                        "declarationDir" => {
+                            doc.declaration_dir = map.next_value_seed(TriStateStringSeed)?;
+                        }
+                        "outFile" => {
+                            doc.out_file = map.next_value_seed(TriStateStringSeed)?;
+                        }
+                        _ => {
+                            let _ = map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(doc)
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RawCompilerOptionsDoc::default())
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RawCompilerOptionsDoc::default())
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RawCompilerOptionsDoc::default())
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RawCompilerOptionsDoc::default())
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(RawCompilerOptionsDoc::default())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+                Ok(RawCompilerOptionsDoc::default())
+            }
+        }
+
+        deserializer.deserialize_any(CoVisitor)
+    }
+}
+
+fn deserialize_optional_string_list<'de, D>(
+    deserializer: D,
+) -> Result<InheritedOption<Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    // Top-level `files`/`include`/`exclude: null` behaves as omitted in TypeScript (keeps parent).
+    Ok(if let Some(arr) = val.as_array() {
+        let items = arr
+            .iter()
+            .filter_map(|item| item.as_str().map(String::from))
+            .collect();
+        InheritedOption::Set(items)
+    } else {
+        InheritedOption::Unset
+    })
+}
+
+struct OptionalStringListSeed;
+impl<'de> de::DeserializeSeed<'de> for OptionalStringListSeed {
+    type Value = InheritedOption<Vec<String>>;
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserialize_optional_string_list(deserializer)
+    }
+}
+
+struct TriStateStringSeed;
+impl<'de> de::DeserializeSeed<'de> for TriStateStringSeed {
+    type Value = InheritedOption<String>;
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserialize_tri_state_string(deserializer)
+    }
+}
+
+struct TriStateStringListSeed;
+impl<'de> de::DeserializeSeed<'de> for TriStateStringListSeed {
+    type Value = InheritedOption<Vec<String>>;
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserialize_tri_state_string_list(deserializer)
+    }
+}
+
+struct TriStatePathsSeed;
+impl<'de> de::DeserializeSeed<'de> for TriStatePathsSeed {
+    type Value = InheritedOption<RawPathsEntries>;
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserialize_tri_state_paths(deserializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for RawTsConfigDoc {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct DocVisitor;
+
+        impl<'de> Visitor<'de> for DocVisitor {
+            type Value = RawTsConfigDoc;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("tsconfig JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut doc = RawTsConfigDoc::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "extends" => {
+                            let val = map.next_value::<Value>()?;
+                            doc.extends.clear();
+                            if let Some(s) = val.as_str() {
+                                doc.extends.push(s.to_string());
+                            } else if let Some(arr) = val.as_array() {
+                                for item in arr {
+                                    if let Some(s) = item.as_str() {
+                                        doc.extends.push(s.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        "references" => {
+                            let val = map.next_value::<Value>()?;
+                            doc.references.clear();
+                            if let Some(arr) = val.as_array() {
+                                for reference in arr {
+                                    if let Some(ref_path) =
+                                        reference.get("path").and_then(|v| v.as_str())
+                                    {
+                                        doc.references.push(ref_path.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        "compilerOptions" => {
+                            doc.compiler_options = map.next_value::<RawCompilerOptionsDoc>()?;
+                        }
+                        "files" => {
+                            doc.files = map.next_value_seed(OptionalStringListSeed)?;
+                        }
+                        "include" => {
+                            doc.include = map.next_value_seed(OptionalStringListSeed)?;
+                        }
+                        "exclude" => {
+                            doc.exclude = map.next_value_seed(OptionalStringListSeed)?;
+                        }
+                        _ => {
+                            let _ = map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(doc)
+            }
+        }
+
+        deserializer.deserialize_map(DocVisitor)
+    }
+}
+
+fn read_tsconfig_doc(tsconfig_path: &Path) -> Option<RawTsConfigDoc> {
     let content = fs::read_to_string(tsconfig_path).ok()?;
-    // Fast path: standard valid JSON without comments/trailing commas
-    if let Ok(val) = serde_json::from_str::<Value>(&content) {
-        return Some(val);
+    if let Ok(doc) = serde_json::from_str::<RawTsConfigDoc>(&content) {
+        return Some(doc);
     }
     let cleaned = strip_jsonc_comments(&content, true);
-    serde_json::from_str::<Value>(&cleaned).ok()
+    serde_json::from_str::<RawTsConfigDoc>(&cleaned).ok()
+}
+
+fn split_package_specifier(spec: &str) -> Option<(&str, &str)> {
+    if spec.starts_with('@') {
+        let first_slash = spec.find('/')?;
+        let rest = &spec[first_slash + 1..];
+        if rest.is_empty() {
+            return None;
+        }
+        match rest.find('/') {
+            Some(second_rel) => {
+                let split = first_slash + 1 + second_rel;
+                Some((&spec[..split], &spec[split + 1..]))
+            }
+            None => Some((spec, "")),
+        }
+    } else {
+        match spec.find('/') {
+            Some(idx) => Some((&spec[..idx], &spec[idx + 1..])),
+            None => Some((spec, "")),
+        }
+    }
+}
+
+fn probe_config_candidate(candidate: PathBuf, fs_cache: Option<&FsCache>) -> Option<PathBuf> {
+    let is_file = |p: &Path| match fs_cache {
+        Some(fc) => fc.is_file(p),
+        None => p.is_file(),
+    };
+    if is_file(&candidate) {
+        return Some(candidate);
+    }
+    let with_json = PathBuf::from(format!("{}.json", candidate.to_string_lossy()));
+    if is_file(&with_json) {
+        return Some(with_json);
+    }
+    let dir_tsconfig = candidate.join("tsconfig.json");
+    if is_file(&dir_tsconfig) {
+        return Some(dir_tsconfig);
+    }
+    None
+}
+
+fn resolve_export_target_file(
+    pkg_dir: &Path,
+    target_template: &str,
+    wildcard: Option<&str>,
+    fs_cache: Option<&FsCache>,
+) -> Option<PathBuf> {
+    if !target_template.starts_with("./") && target_template != "." {
+        return None;
+    }
+    let substituted = match wildcard {
+        Some(wc) if target_template.contains('*') => target_template.replace('*', wc),
+        _ => target_template.to_string(),
+    };
+    let norm = normalize_tsconfig_rel(&substituted);
+    let candidate = fast_join_path(pkg_dir, &norm);
+    // Prevent `..` traversal outside the package root.
+    if !candidate.starts_with(pkg_dir) {
+        return None;
+    }
+    let is_file = |p: &Path| match fs_cache {
+        Some(fc) => fc.is_file(p),
+        None => p.is_file(),
+    };
+    if is_file(&candidate) {
+        let is_json = candidate
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("json"))
+            .unwrap_or(false);
+        if is_json {
+            return Some(candidate);
+        }
+        return None;
+    }
+    let with_json = PathBuf::from(format!("{}.json", candidate.to_string_lossy()));
+    if with_json.starts_with(pkg_dir) && is_file(&with_json) {
+        return Some(with_json);
+    }
+    None
+}
+
+enum OrderedJson {
+    Null,
+    String(String),
+    Array(Vec<OrderedJson>),
+    Object(Vec<(String, OrderedJson)>),
+    Other,
+}
+
+impl OrderedJson {
+    fn get(&self, key: &str) -> Option<&OrderedJson> {
+        match self {
+            OrderedJson::Object(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            OrderedJson::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for OrderedJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OrderedJsonVisitor;
+
+        impl<'de> Visitor<'de> for OrderedJsonVisitor {
+            type Value = OrderedJson;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OrderedJson::Null)
+            }
+
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OrderedJson::Other)
+            }
+
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OrderedJson::Other)
+            }
+
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OrderedJson::Other)
+            }
+
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OrderedJson::Other)
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OrderedJson::String(v.to_string()))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(OrderedJson::String(v))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element::<OrderedJson>()? {
+                    items.push(item);
+                }
+                Ok(OrderedJson::Array(items))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut entries: Vec<(String, OrderedJson)> = Vec::new();
+                while let Some((k, v)) = map.next_entry::<String, OrderedJson>()? {
+                    if let Some(existing) = entries.iter_mut().find(|(ek, _)| *ek == k) {
+                        existing.1 = v;
+                    } else {
+                        entries.push((k, v));
+                    }
+                }
+                Ok(OrderedJson::Object(entries))
+            }
+        }
+
+        deserializer.deserialize_any(OrderedJsonVisitor)
+    }
+}
+
+fn resolve_export_value(
+    pkg_dir: &Path,
+    val: &OrderedJson,
+    wildcard: Option<&str>,
+    fs_cache: Option<&FsCache>,
+) -> Option<PathBuf> {
+    match val {
+        OrderedJson::Null => None,
+        OrderedJson::String(s) => resolve_export_target_file(pkg_dir, s, wildcard, fs_cache),
+        OrderedJson::Array(arr) => {
+            for item in arr {
+                if let Some(found) = resolve_export_value(pkg_dir, item, wildcard, fs_cache) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        OrderedJson::Object(entries) => {
+            // TypeScript's `nodeNextJsonConfigResolver` uses active conditions
+            // `node`, `require`, `types`, `default` in package.json key declaration order.
+            for (cond, cond_val) in entries {
+                if matches!(cond.as_str(), "node" | "require" | "types" | "default") {
+                    if matches!(cond_val, OrderedJson::Null) {
+                        return None;
+                    }
+                    if let Some(found) = resolve_export_value(pkg_dir, cond_val, wildcard, fs_cache)
+                    {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        OrderedJson::Other => None,
+    }
+}
+
+fn resolve_package_exports_config(
+    pkg_dir: &Path,
+    exports: &OrderedJson,
+    subpath: &str,
+    fs_cache: Option<&FsCache>,
+) -> Option<PathBuf> {
+    let export_key = if subpath.is_empty() {
+        ".".to_string()
+    } else {
+        format!("./{}", subpath.trim_start_matches('/'))
+    };
+
+    match exports {
+        OrderedJson::String(_) | OrderedJson::Array(_) => {
+            if export_key == "." {
+                resolve_export_value(pkg_dir, exports, None, fs_cache)
+            } else {
+                None
+            }
+        }
+        OrderedJson::Object(entries) => {
+            let is_subpath_map = entries.iter().any(|(k, _)| k.starts_with('.'));
+            if !is_subpath_map {
+                return if export_key == "." {
+                    resolve_export_value(pkg_dir, exports, None, fs_cache)
+                } else {
+                    None
+                };
+            }
+
+            if let Some((_, exact_val)) = entries.iter().find(|(k, _)| k == &export_key) {
+                return resolve_export_value(pkg_dir, exact_val, None, fs_cache);
+            }
+
+            // Pattern match (`./*`, `./*.json`): longest prefix, then longest suffix.
+            let mut best: Option<(usize, usize, &str, &OrderedJson)> = None;
+            for (pat_key, pat_val) in entries {
+                let Some(star) = pat_key.find('*') else {
+                    continue;
+                };
+                if pat_key[star + 1..].contains('*') {
+                    continue;
+                }
+                let prefix = &pat_key[..star];
+                let suffix = &pat_key[star + 1..];
+                if export_key.len() >= prefix.len() + suffix.len()
+                    && export_key.starts_with(prefix)
+                    && export_key.ends_with(suffix)
+                {
+                    let matched = &export_key[prefix.len()..export_key.len() - suffix.len()];
+                    let better = best.map_or(true, |(bp, bs, _, _)| {
+                        prefix.len() > bp || (prefix.len() == bp && suffix.len() > bs)
+                    });
+                    if better {
+                        best = Some((prefix.len(), suffix.len(), matched, pat_val));
+                    }
+                }
+            }
+            if let Some((_, _, matched, pat_val)) = best {
+                return resolve_export_value(pkg_dir, pat_val, Some(matched), fs_cache);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn resolve_package_extends_in_dir(
+    pkg_dir: &Path,
+    subpath: &str,
+    fs_cache: Option<&FsCache>,
+) -> Option<PathBuf> {
+    let pkg_json_path = pkg_dir.join("package.json");
+    let pkg_json = fs::read_to_string(&pkg_json_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<OrderedJson>(&raw).ok());
+
+    if let Some(ref pkg) = pkg_json {
+        if let Some(exports) = pkg.get("exports") {
+            return resolve_package_exports_config(pkg_dir, exports, subpath, fs_cache);
+        }
+        if subpath.is_empty() {
+            if let Some(ts_entry) = pkg.get("tsconfig").and_then(|v| v.as_str()) {
+                let norm = normalize_tsconfig_rel(ts_entry);
+                let candidate = fast_join_path(pkg_dir, &norm);
+                return probe_config_candidate(candidate, fs_cache);
+            }
+        }
+    }
+
+    if subpath.is_empty() {
+        let default_ts = pkg_dir.join("tsconfig.json");
+        let is_file = match fs_cache {
+            Some(fc) => fc.is_file(&default_ts),
+            None => default_ts.is_file(),
+        };
+        if is_file {
+            return Some(default_ts);
+        }
+        return None;
+    }
+
+    let candidate = fast_join_path(pkg_dir, subpath);
+    probe_config_candidate(candidate, fs_cache)
 }
 
 fn resolve_extends_path(
@@ -329,38 +1193,75 @@ fn resolve_extends_path(
     extends_str: &str,
     fs_cache: Option<&FsCache>,
 ) -> Option<PathBuf> {
-    if extends_str.starts_with('.') || Path::new(extends_str).is_absolute() {
-        let candidate = fast_join_path(base_dir, extends_str);
-        let is_file = |p: &Path| match fs_cache {
-            Some(fc) => fc.is_file(p),
-            None => p.is_file(),
-        };
-        if is_file(&candidate) {
-            return Some(candidate);
+    let norm_ext = normalize_tsconfig_rel(extends_str);
+    if norm_ext.starts_with('.') || Path::new(&norm_ext).is_absolute() {
+        let candidate = fast_join_path(base_dir, &norm_ext);
+        return probe_config_candidate(candidate, fs_cache);
+    }
+
+    let (pkg_name, subpath) = split_package_specifier(&norm_ext)?;
+    let is_dir = |p: &Path| match fs_cache {
+        Some(fc) => fc.is_dir(p),
+        None => p.is_dir(),
+    };
+    let mut cur = Some(base_dir);
+    while let Some(dir) = cur {
+        let pkg_dir = fast_join_path(&dir.join("node_modules"), pkg_name);
+        if is_dir(&pkg_dir) {
+            return resolve_package_extends_in_dir(&pkg_dir, subpath, fs_cache);
         }
-        let with_json = PathBuf::from(format!("{}.json", candidate.to_string_lossy()));
-        if is_file(&with_json) {
-            return Some(with_json);
-        }
-        let dir_tsconfig = candidate.join("tsconfig.json");
-        if is_file(&dir_tsconfig) {
-            return Some(dir_tsconfig);
-        }
+        cur = dir.parent().filter(|p| *p != dir);
     }
     None
+}
+
+fn convert_path_list(
+    list: InheritedOption<Vec<String>>,
+    defining_dir: &Path,
+) -> InheritedOption<Vec<TsConfigPathValue>> {
+    match list {
+        InheritedOption::Unset => InheritedOption::Unset,
+        InheritedOption::Cleared => InheritedOption::Cleared,
+        InheritedOption::Set(items) => InheritedOption::Set(
+            items
+                .into_iter()
+                .map(|s| TsConfigPathValue::from_raw(&s, defining_dir))
+                .collect(),
+        ),
+    }
+}
+
+fn convert_path_value(
+    val: InheritedOption<String>,
+    defining_dir: &Path,
+) -> InheritedOption<TsConfigPathValue> {
+    match val {
+        InheritedOption::Unset => InheritedOption::Unset,
+        InheritedOption::Cleared => InheritedOption::Cleared,
+        InheritedOption::Set(s) => {
+            InheritedOption::Set(TsConfigPathValue::from_raw(&s, defining_dir))
+        }
+    }
 }
 
 #[derive(Clone)]
 struct RawParsedProject {
     dir: PathBuf,
-    base_url: Option<PathBuf>,
-    paths: Vec<(String, Vec<String>)>,
+    base_url: InheritedOption<TsConfigPathValue>,
+    paths: InheritedOption<RawPathsTable>,
+    root_dirs: InheritedOption<Vec<TsConfigPathValue>>,
+    out_dir: InheritedOption<TsConfigPathValue>,
+    declaration_dir: InheritedOption<TsConfigPathValue>,
+    out_file: InheritedOption<TsConfigPathValue>,
+    files: InheritedOption<Vec<TsConfigPathValue>>,
+    include: InheritedOption<Vec<TsConfigPathValue>>,
+    exclude: InheritedOption<Vec<TsConfigPathValue>>,
 }
 
 fn parse_single_project_cached(
     tsconfig_path: &Path,
     visited_extends: &mut HashSet<PathBuf>,
-    json_cache: &mut FxHashMap<PathBuf, Option<Value>>,
+    doc_cache: &mut FxHashMap<PathBuf, Option<RawTsConfigDoc>>,
     parsed_cache: &mut FxHashMap<PathBuf, Option<RawParsedProject>>,
     fs_cache: Option<&FsCache>,
 ) -> Option<RawParsedProject> {
@@ -378,78 +1279,193 @@ fn parse_single_project_cached(
         return None;
     }
 
-    let json = json_cache
+    let doc = match doc_cache
         .entry(full_path.clone())
-        .or_insert_with(|| read_tsconfig_json(&full_path))
-        .clone()?;
-    let dir = full_path.parent()?.to_path_buf();
-
-    let mut base_url: Option<PathBuf> = None;
-    let mut paths_map: Vec<(String, Vec<String>)> = Vec::new();
-
-    if let Some(ext_val) = json.get("extends") {
-        let mut parent_specs: Vec<&str> = Vec::new();
-        if let Some(s) = ext_val.as_str() {
-            parent_specs.push(s);
-        } else if let Some(arr) = ext_val.as_array() {
-            for item in arr {
-                if let Some(s) = item.as_str() {
-                    parent_specs.push(s);
-                }
-            }
+        .or_insert_with(|| read_tsconfig_doc(&full_path))
+        .clone()
+    {
+        Some(val) => val,
+        None => {
+            visited_extends.remove(&full_path);
+            return None;
         }
-        for spec in parent_specs {
-            if let Some(parent_path) = resolve_extends_path(&dir, spec, fs_cache) {
-                if let Some(parent_proj) = parse_single_project_cached(
-                    &parent_path,
-                    visited_extends,
-                    json_cache,
-                    parsed_cache,
-                    fs_cache,
-                ) {
-                    if parent_proj.base_url.is_some() {
-                        base_url = parent_proj.base_url;
-                    }
-                    for (k, v) in parent_proj.paths {
-                        if let Some(existing) = paths_map.iter_mut().find(|(ek, _)| ek == &k) {
-                            existing.1 = v;
-                        } else {
-                            paths_map.push((k, v));
-                        }
-                    }
-                }
-            }
-        }
-    }
+    };
+    let Some(dir) = full_path.parent().map(Path::to_path_buf) else {
+        visited_extends.remove(&full_path);
+        return None;
+    };
 
-    if let Some(co) = json.get("compilerOptions") {
-        if let Some(bu) = co.get("baseUrl").and_then(|v| v.as_str()) {
-            base_url = Some(fast_join_path(&dir, bu));
-        }
-        if let Some(paths_obj) = co.get("paths").and_then(|v| v.as_object()) {
-            for (k, v) in paths_obj {
-                if let Some(arr) = v.as_array() {
-                    let values: Vec<String> = arr
-                        .iter()
-                        .filter_map(|item| item.as_str().map(String::from))
-                        .collect();
-                    if let Some(existing) = paths_map.iter_mut().find(|(ek, _)| ek == k) {
-                        existing.1 = values;
-                    } else {
-                        paths_map.push((k.clone(), values));
-                    }
-                }
+    let mut base_url: InheritedOption<TsConfigPathValue> = InheritedOption::Unset;
+    let mut paths: InheritedOption<RawPathsTable> = InheritedOption::Unset;
+    let mut root_dirs: InheritedOption<Vec<TsConfigPathValue>> = InheritedOption::Unset;
+    let mut out_dir: InheritedOption<TsConfigPathValue> = InheritedOption::Unset;
+    let mut declaration_dir: InheritedOption<TsConfigPathValue> = InheritedOption::Unset;
+    let mut out_file: InheritedOption<TsConfigPathValue> = InheritedOption::Unset;
+    let mut files: InheritedOption<Vec<TsConfigPathValue>> = InheritedOption::Unset;
+    let mut include: InheritedOption<Vec<TsConfigPathValue>> = InheritedOption::Unset;
+    let mut exclude: InheritedOption<Vec<TsConfigPathValue>> = InheritedOption::Unset;
+
+    for spec in &doc.extends {
+        if let Some(parent_path) = resolve_extends_path(&dir, spec, fs_cache) {
+            if let Some(parent_proj) = parse_single_project_cached(
+                &parent_path,
+                visited_extends,
+                doc_cache,
+                parsed_cache,
+                fs_cache,
+            ) {
+                base_url.apply_override(parent_proj.base_url);
+                paths.apply_override(parent_proj.paths);
+                root_dirs.apply_override(parent_proj.root_dirs);
+                out_dir.apply_override(parent_proj.out_dir);
+                declaration_dir.apply_override(parent_proj.declaration_dir);
+                out_file.apply_override(parent_proj.out_file);
+                files.apply_override(parent_proj.files);
+                include.apply_override(parent_proj.include);
+                exclude.apply_override(parent_proj.exclude);
             }
         }
     }
+
+    let co = doc.compiler_options;
+    base_url.apply_override(convert_path_value(co.base_url, &dir));
+    paths.apply_override(match co.paths {
+        InheritedOption::Unset => InheritedOption::Unset,
+        InheritedOption::Cleared => InheritedOption::Cleared,
+        InheritedOption::Set(entries) => InheritedOption::Set(RawPathsTable {
+            entries,
+            origin_dir: dir.clone(),
+        }),
+    });
+    root_dirs.apply_override(convert_path_list(co.root_dirs, &dir));
+    out_dir.apply_override(convert_path_value(co.out_dir, &dir));
+    declaration_dir.apply_override(convert_path_value(co.declaration_dir, &dir));
+    out_file.apply_override(convert_path_value(co.out_file, &dir));
+
+    files.apply_override(convert_path_list(doc.files, &dir));
+    include.apply_override(convert_path_list(doc.include, &dir));
+    exclude.apply_override(convert_path_list(doc.exclude, &dir));
+
+    visited_extends.remove(&full_path);
 
     let proj = RawParsedProject {
         dir,
         base_url,
-        paths: paths_map,
+        paths,
+        root_dirs,
+        out_dir,
+        declaration_dir,
+        out_file,
+        files,
+        include,
+        exclude,
     };
     parsed_cache.insert(full_path, Some(proj.clone()));
     Some(proj)
+}
+
+fn finalize_raw_project(raw: RawParsedProject, fs_cache: Option<&FsCache>) -> TsConfigProject {
+    let leaf_dir = raw.dir;
+    let base_url = raw.base_url.into_option().map(|v| v.resolve(&leaf_dir));
+
+    let finalized_paths: Vec<(String, Vec<String>)> = match raw.paths.into_option() {
+        Some(table) => table
+            .entries
+            .into_iter()
+            .map(|(pattern, raw_targets)| {
+                let targets = raw_targets
+                    .into_iter()
+                    .map(|target| {
+                        if starts_with_config_dir(&target) {
+                            // TypeScript normalizes `${configDir}` targets (collapsing `..` and
+                            // stripping trailing `/`) before wildcard substitution.
+                            expand_config_dir_path(&target, &leaf_dir)
+                                .to_string_lossy()
+                                .into_owned()
+                        } else {
+                            let norm = normalize_tsconfig_rel(&target);
+                            if Path::new(&norm).is_absolute() {
+                                norm
+                            } else if base_url.is_none() && table.origin_dir != leaf_dir {
+                                // Without `baseUrl`, relative `paths` targets resolve against the
+                                // defining config's directory (`pathsBasePath`).
+                                join_pattern_target(&table.origin_dir, &norm)
+                            } else {
+                                norm
+                            }
+                        }
+                    })
+                    .collect();
+                (pattern, targets)
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+
+    let root_dirs = raw
+        .root_dirs
+        .into_option()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|v| {
+            let p = v.resolve(&leaf_dir);
+            match fs_cache {
+                Some(fc) if fc.is_dir(&p) => fc.canonicalize(&p),
+                None if p.is_dir() => crate::utils::path::canonicalize_clean(&p).unwrap_or(p),
+                _ => p,
+            }
+        })
+        .collect();
+
+    let out_dir = raw.out_dir.into_option().map(|v| v.resolve(&leaf_dir));
+    let declaration_dir = raw
+        .declaration_dir
+        .into_option()
+        .map(|v| v.resolve(&leaf_dir));
+    let out_file = raw.out_file.into_option().map(|v| v.resolve(&leaf_dir));
+    let files = raw
+        .files
+        .into_option()
+        .map(|list| list.into_iter().map(|v| v.resolve(&leaf_dir)).collect());
+    let include = raw
+        .include
+        .into_option()
+        .map(|list| list.into_iter().map(|v| v.resolve(&leaf_dir)).collect());
+    let exclude = match raw.exclude.into_option() {
+        Some(list) => Some(list.into_iter().map(|v| v.resolve(&leaf_dir)).collect()),
+        None => {
+            let mut derived = Vec::new();
+            if let Some(ref od) = out_dir {
+                derived.push(od.clone());
+            }
+            if let Some(ref dd) = declaration_dir {
+                if !derived.contains(dd) {
+                    derived.push(dd.clone());
+                }
+            }
+            if derived.is_empty() {
+                None
+            } else {
+                Some(derived)
+            }
+        }
+    };
+
+    TsConfigProject::from_raw(
+        leaf_dir,
+        base_url,
+        finalized_paths,
+        ProjectExtraFields {
+            root_dirs,
+            out_dir,
+            declaration_dir,
+            out_file,
+            files,
+            include,
+            exclude,
+        },
+        fs_cache,
+    )
 }
 
 fn resolve_reference_tsconfig(
@@ -457,7 +1473,8 @@ fn resolve_reference_tsconfig(
     reference_path: &str,
     fs_cache: Option<&FsCache>,
 ) -> PathBuf {
-    let target = fast_join_path(base_dir, reference_path);
+    let norm = normalize_tsconfig_rel(reference_path);
+    let target = fast_join_path(base_dir, &norm);
     let is_dir = match fs_cache {
         Some(fc) => fc.is_dir(&target),
         None => target.is_dir(),
@@ -475,14 +1492,14 @@ fn load_tsconfig_projects_with_cache(
 ) -> Vec<TsConfigProject> {
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut projects: Vec<TsConfigProject> = Vec::new();
-    let mut json_cache: FxHashMap<PathBuf, Option<Value>> = FxHashMap::default();
+    let mut doc_cache: FxHashMap<PathBuf, Option<RawTsConfigDoc>> = FxHashMap::default();
     let mut parsed_cache: FxHashMap<PathBuf, Option<RawParsedProject>> = FxHashMap::default();
 
     fn visit(
         current: &Path,
         seen: &mut HashSet<PathBuf>,
         projects: &mut Vec<TsConfigProject>,
-        json_cache: &mut FxHashMap<PathBuf, Option<Value>>,
+        doc_cache: &mut FxHashMap<PathBuf, Option<RawTsConfigDoc>>,
         parsed_cache: &mut FxHashMap<PathBuf, Option<RawParsedProject>>,
         fs_cache: Option<&FsCache>,
     ) {
@@ -494,9 +1511,9 @@ fn load_tsconfig_projects_with_cache(
         if !seen.insert(full_path.clone()) {
             return;
         }
-        let Some(json) = json_cache
+        let Some(doc) = doc_cache
             .entry(full_path.clone())
-            .or_insert_with(|| read_tsconfig_json(&full_path))
+            .or_insert_with(|| read_tsconfig_doc(&full_path))
             .clone()
         else {
             return;
@@ -505,27 +1522,18 @@ fn load_tsconfig_projects_with_cache(
         if let Some(raw) = parse_single_project_cached(
             &full_path,
             &mut visited_extends,
-            json_cache,
+            doc_cache,
             parsed_cache,
             fs_cache,
         ) {
-            projects.push(TsConfigProject::from_raw(
-                raw.dir,
-                raw.base_url,
-                raw.paths,
-                fs_cache,
-            ));
+            projects.push(finalize_raw_project(raw, fs_cache));
         }
         let Some(base_dir) = full_path.parent() else {
             return;
         };
-        if let Some(refs) = json.get("references").and_then(|v| v.as_array()) {
-            for reference in refs {
-                if let Some(ref_path) = reference.get("path").and_then(|v| v.as_str()) {
-                    let target = resolve_reference_tsconfig(base_dir, ref_path, fs_cache);
-                    visit(&target, seen, projects, json_cache, parsed_cache, fs_cache);
-                }
-            }
+        for ref_path in &doc.references {
+            let target = resolve_reference_tsconfig(base_dir, ref_path, fs_cache);
+            visit(&target, seen, projects, doc_cache, parsed_cache, fs_cache);
         }
     }
 
@@ -533,7 +1541,7 @@ fn load_tsconfig_projects_with_cache(
         tsconfig_path,
         &mut seen,
         &mut projects,
-        &mut json_cache,
+        &mut doc_cache,
         &mut parsed_cache,
         fs_cache,
     );
@@ -722,6 +1730,802 @@ mod tests {
             "solution tsconfig should pick up paths from sibling tsconfig.app.json: {:?}",
             proj.paths
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inherited_configdir_paths_expand_to_leaf_config_dir_across_single_and_multilevel_extends() {
+        let dir = make_temp_dir("configdir_multilevel");
+        let grand_dir = dir.join("grand");
+        let mid_dir = dir.join("mid");
+        let app_dir = dir.join("app");
+        let app_src = app_dir.join("src");
+        let grand_src = grand_dir.join("src");
+        fs::create_dir_all(&grand_src).unwrap();
+        fs::create_dir_all(&mid_dir).unwrap();
+        fs::create_dir_all(&app_src).unwrap();
+
+        fs::write(
+            grand_dir.join("base.json"),
+            r#"{
+  "compilerOptions": {
+    "paths": {
+      "@local/*": ["${configDir}/src/*"],
+      "@fallback/*": ["${configDir}/gen/*", "${configDir}/src/*"],
+      "@parent/*": ["${configDir}/../shared/*"],
+      "@exact": ["${configDir}"],
+      "@backslash/*": ["${configDir}\\src\\*"],
+      "@nosep/*": ["${configDir}src/*"],
+      "@mid-ignored/*": ["foo/${configDir}/src/*"],
+      "@dot-ignored/*": ["./${configDir}/src/*"],
+      "@upper-ignored/*": ["${CONFIGDIR}/src/*"]
+    }
+  }
+}"#,
+        )
+        .unwrap();
+        fs::write(
+            mid_dir.join("mid.json"),
+            r#"{ "extends": "../grand/base.json" }"#,
+        )
+        .unwrap();
+        let app_ts = app_dir.join("tsconfig.json");
+        fs::write(&app_ts, r#"{ "extends": "../mid/mid.json" }"#).unwrap();
+
+        let resolver = TsConfigResolver::new(Some(app_ts));
+        let proj = resolver.resolve_project_arc(&app_src).expect("project");
+        let canonical_app = crate::utils::path::canonicalize_clean(&app_dir).unwrap();
+        let canonical_root = crate::utils::path::canonicalize_clean(&dir).unwrap();
+
+        let resolve_target = |req: &str| -> Vec<String> {
+            for (pat, targets) in &proj.compiled_paths {
+                if let Some(wc) = pat.match_wildcard(req) {
+                    return targets
+                        .iter()
+                        .map(|t| t.apply(&proj.alias_root_path, wc).replace('\\', "/"))
+                        .collect();
+                }
+            }
+            vec![]
+        };
+
+        let app_str = canonical_app.to_string_lossy().replace('\\', "/");
+        let root_str = canonical_root.to_string_lossy().replace('\\', "/");
+
+        assert_eq!(
+            resolve_target("@local/b"),
+            vec![format!("{}/src/b", app_str)]
+        );
+        assert_eq!(
+            resolve_target("@fallback/b"),
+            vec![format!("{}/gen/b", app_str), format!("{}/src/b", app_str)]
+        );
+        assert_eq!(
+            resolve_target("@parent/util"),
+            vec![format!("{}/shared/util", root_str)]
+        );
+        assert_eq!(resolve_target("@exact"), vec![app_str.clone()]);
+        assert_eq!(
+            resolve_target("@backslash/b"),
+            vec![format!("{}/src/b", app_str)]
+        );
+        assert_eq!(
+            resolve_target("@nosep/b"),
+            vec![format!("{}/src/b", app_str)]
+        );
+
+        // Non-leading or wrong-case `${configDir}` must NOT be expanded
+        let mid_ignored = &resolve_target("@mid-ignored/b")[0];
+        assert!(
+            mid_ignored.contains("${configDir}"),
+            "non-leading configDir must stay literal, got: {}",
+            mid_ignored
+        );
+        let dot_ignored = &resolve_target("@dot-ignored/b")[0];
+        assert!(
+            dot_ignored.contains("${configDir}"),
+            "./ prefixed configDir must stay literal, got: {}",
+            dot_ignored
+        );
+        let upper_ignored = &resolve_target("@upper-ignored/b")[0];
+        assert!(
+            upper_ignored.contains("${CONFIGDIR}"),
+            "wrong-case CONFIGDIR must stay literal, got: {}",
+            upper_ignored
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inherited_non_configdir_paths_and_baseurl_preserve_ts_defining_dir_semantics() {
+        let dir = make_temp_dir("non_configdir_semantics");
+        let base_dir = dir.join("base");
+        let app_dir = dir.join("app");
+        fs::create_dir_all(base_dir.join("src")).unwrap();
+        fs::create_dir_all(app_dir.join("src")).unwrap();
+
+        let canonical_base = crate::utils::path::canonicalize_clean(&base_dir).unwrap();
+        let canonical_app = crate::utils::path::canonicalize_clean(&app_dir).unwrap();
+        let base_str = canonical_base.to_string_lossy().replace('\\', "/");
+        let app_str = canonical_app.to_string_lossy().replace('\\', "/");
+
+        // 1. Parent relative paths with NO baseUrl -> resolves against parent dir (base/)
+        fs::write(
+            base_dir.join("rel_only.json"),
+            r#"{ "compilerOptions": { "paths": { "@rel/*": ["./src/*"] } } }"#,
+        )
+        .unwrap();
+        let app_rel = app_dir.join("tsconfig.rel.json");
+        fs::write(&app_rel, r#"{ "extends": "../base/rel_only.json" }"#).unwrap();
+        let proj_rel = TsConfigResolver::new(Some(app_rel))
+            .resolve_project_arc(&app_dir)
+            .unwrap();
+        let mapped_rel = proj_rel.compiled_paths[0].1[0]
+            .apply(&proj_rel.alias_root_path, "b")
+            .replace('\\', "/");
+        assert_eq!(mapped_rel, format!("{}/src/b", base_str));
+
+        // 2. Parent baseUrl="${configDir}" + relative paths -> resolves against leaf dir (app/)
+        fs::write(
+            base_dir.join("cd_baseurl.json"),
+            r#"{ "compilerOptions": { "baseUrl": "${configDir}", "paths": { "@rel/*": ["src/*"] } } }"#,
+        )
+        .unwrap();
+        let app_cd_bu = app_dir.join("tsconfig.cd_bu.json");
+        fs::write(&app_cd_bu, r#"{ "extends": "../base/cd_baseurl.json" }"#).unwrap();
+        let proj_cd_bu = TsConfigResolver::new(Some(app_cd_bu))
+            .resolve_project_arc(&app_dir)
+            .unwrap();
+        assert_eq!(
+            proj_cd_bu.base_url.as_deref(),
+            Some(canonical_app.as_path())
+        );
+        let mapped_cd_bu = proj_cd_bu.compiled_paths[0].1[0]
+            .apply(&proj_cd_bu.alias_root_path, "b")
+            .replace('\\', "/");
+        assert_eq!(mapped_cd_bu, format!("{}/src/b", app_str));
+
+        // 3. Parent baseUrl="." (base/) + child ${configDir} paths -> baseUrl stays base/, paths hits app/
+        fs::write(
+            base_dir.join("dot_baseurl.json"),
+            r#"{ "compilerOptions": { "baseUrl": "." } }"#,
+        )
+        .unwrap();
+        let app_mix = app_dir.join("tsconfig.mix.json");
+        fs::write(
+            &app_mix,
+            r#"{
+  "extends": "../base/dot_baseurl.json",
+  "compilerOptions": {
+    "paths": {
+      "@local/*": ["${configDir}/src/*"],
+      "@from-bu/*": ["./src/*"]
+    }
+  }
+}"#,
+        )
+        .unwrap();
+        let proj_mix = TsConfigResolver::new(Some(app_mix))
+            .resolve_project_arc(&app_dir)
+            .unwrap();
+        assert_eq!(proj_mix.base_url.as_deref(), Some(canonical_base.as_path()));
+        let lookup = |req: &str| -> String {
+            for (pat, targets) in &proj_mix.compiled_paths {
+                if let Some(wc) = pat.match_wildcard(req) {
+                    return targets[0]
+                        .apply(&proj_mix.alias_root_path, wc)
+                        .replace('\\', "/");
+                }
+            }
+            panic!("missing pattern for {}", req);
+        };
+        assert_eq!(lookup("@local/b"), format!("{}/src/b", app_str));
+        assert_eq!(lookup("@from-bu/b"), format!("{}/src/b", base_str));
+
+        // 4. Parent relative paths + child baseUrl="." -> relative paths resolve against child baseUrl (app/)
+        let app_child_bu = app_dir.join("tsconfig.child_bu.json");
+        fs::write(
+            &app_child_bu,
+            r#"{ "extends": "../base/rel_only.json", "compilerOptions": { "baseUrl": "." } }"#,
+        )
+        .unwrap();
+        let proj_child_bu = TsConfigResolver::new(Some(app_child_bu))
+            .resolve_project_arc(&app_dir)
+            .unwrap();
+        assert_eq!(
+            proj_child_bu.base_url.as_deref(),
+            Some(canonical_app.as_path())
+        );
+        let mapped_child_bu = proj_child_bu.compiled_paths[0].1[0]
+            .apply(&proj_child_bu.alias_root_path, "b")
+            .replace('\\', "/");
+        assert_eq!(mapped_child_bu, format!("{}/src/b", app_str));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inherited_files_include_exclude_outdir_rootdirs_and_prefix_collision_safety() {
+        let dir = make_temp_dir("fields_and_prefix_collision");
+        let base_dir = dir.join("base");
+        let app_dir = dir.join("app");
+        let app2_dir = dir.join("app2");
+        fs::create_dir_all(&base_dir).unwrap();
+        fs::create_dir_all(app_dir.join("src")).unwrap();
+        fs::create_dir_all(app_dir.join("gen")).unwrap();
+        fs::create_dir_all(app2_dir.join("src")).unwrap();
+
+        let canonical_base = crate::utils::path::canonicalize_clean(&base_dir).unwrap();
+        let canonical_app = crate::utils::path::canonicalize_clean(&app_dir).unwrap();
+        let canonical_app2 = crate::utils::path::canonicalize_clean(&app2_dir).unwrap();
+
+        // 1. Inherited ${configDir} fields + default exclude derived from outDir & declarationDir
+        fs::write(
+            base_dir.join("cd.json"),
+            r#"{
+  "compilerOptions": {
+    "rootDirs": ["${configDir}/src", "${configDir}/gen"],
+    "outDir": "${configDir}/dist/",
+    "declarationDir": "${configDir}/types",
+    "outFile": "${configDir}/bundle.js"
+  },
+  "files": ["${configDir}/src/entry.ts"],
+  "include": ["${configDir}/src/**/*.ts"]
+}"#,
+        )
+        .unwrap();
+        let app_cd = app_dir.join("tsconfig.cd.json");
+        fs::write(&app_cd, r#"{ "extends": "../base/cd.json" }"#).unwrap();
+        let proj_cd = TsConfigResolver::new(Some(app_cd))
+            .resolve_project_arc(&app_dir)
+            .unwrap();
+
+        assert_eq!(
+            proj_cd.root_dirs,
+            vec![canonical_app.join("src"), canonical_app.join("gen")]
+        );
+        assert_eq!(proj_cd.out_dir, Some(canonical_app.join("dist")));
+        assert_eq!(proj_cd.declaration_dir, Some(canonical_app.join("types")));
+        assert_eq!(proj_cd.out_file, Some(canonical_app.join("bundle.js")));
+        assert_eq!(
+            proj_cd.files,
+            Some(vec![canonical_app.join("src/entry.ts")])
+        );
+        assert_eq!(
+            proj_cd.include,
+            Some(vec![canonical_app.join("src/**/*.ts")])
+        );
+        assert_eq!(
+            proj_cd.exclude,
+            Some(vec![
+                canonical_app.join("dist"),
+                canonical_app.join("types"),
+            ])
+        );
+
+        // Component-safe prefix checks: /repo/app does not match /repo/app2,
+        // and rootDirs requires a trailing separator when candidate equals root_dir.
+        assert_eq!(
+            proj_cd.longest_root_dir_match(&canonical_app.join("src/a.ts"), false),
+            Some((0, Path::new("a.ts")))
+        );
+        assert_eq!(
+            proj_cd.longest_root_dir_match(&canonical_app2.join("src/a.ts"), false),
+            None
+        );
+        assert_eq!(
+            proj_cd.longest_root_dir_match(&canonical_app.join("src"), false),
+            None
+        );
+        assert_eq!(
+            proj_cd.longest_root_dir_match(&canonical_app.join("src"), true),
+            Some((0, Path::new("")))
+        );
+
+        // 2. Explicit exclude overrides default outDir/declarationDir exclude
+        fs::write(
+            base_dir.join("explicit_excl.json"),
+            r#"{
+  "compilerOptions": { "outDir": "${configDir}/dist" },
+  "exclude": ["${configDir}/custom_ignore"]
+}"#,
+        )
+        .unwrap();
+        let app_excl = app_dir.join("tsconfig.excl.json");
+        fs::write(&app_excl, r#"{ "extends": "../base/explicit_excl.json" }"#).unwrap();
+        let proj_excl = TsConfigResolver::new(Some(app_excl))
+            .resolve_project_arc(&app_dir)
+            .unwrap();
+        assert_eq!(
+            proj_excl.exclude,
+            Some(vec![canonical_app.join("custom_ignore")])
+        );
+
+        // 3. Traditional relative fields (NO ${configDir}) resolve relative to defining config (base/)
+        fs::write(
+            base_dir.join("rel.json"),
+            r#"{
+  "compilerOptions": {
+    "rootDirs": ["./src", "./gen"],
+    "outDir": "./dist",
+    "declarationDir": "./types"
+  },
+  "include": ["src/**/*.ts"]
+}"#,
+        )
+        .unwrap();
+        let app_rel = app_dir.join("tsconfig.rel.json");
+        fs::write(&app_rel, r#"{ "extends": "../base/rel.json" }"#).unwrap();
+        let proj_rel = TsConfigResolver::new(Some(app_rel))
+            .resolve_project_arc(&app_dir)
+            .unwrap();
+        assert_eq!(
+            proj_rel.root_dirs,
+            vec![canonical_base.join("src"), canonical_base.join("gen")]
+        );
+        assert_eq!(proj_rel.out_dir, Some(canonical_base.join("dist")));
+        assert_eq!(
+            proj_rel.include,
+            Some(vec![canonical_base.join("src/**/*.ts")])
+        );
+        assert_eq!(
+            proj_rel.exclude,
+            Some(vec![
+                canonical_base.join("dist"),
+                canonical_base.join("types"),
+            ])
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_base_configdir_is_not_poisoned_across_referenced_projects() {
+        let dir = make_temp_dir("shared_base_refs");
+        let base_dir = dir.join("base");
+        let app1_dir = dir.join("app");
+        let app2_dir = dir.join("app2");
+        fs::create_dir_all(&base_dir).unwrap();
+        fs::create_dir_all(app1_dir.join("src")).unwrap();
+        fs::create_dir_all(app2_dir.join("src")).unwrap();
+
+        fs::write(
+            base_dir.join("base.json"),
+            r#"{
+  "compilerOptions": {
+    "baseUrl": "${configDir}",
+    "paths": { "@local/*": ["${configDir}/src/*"] }
+  }
+}"#,
+        )
+        .unwrap();
+        fs::write(
+            app1_dir.join("tsconfig.json"),
+            r#"{ "extends": "../base/base.json" }"#,
+        )
+        .unwrap();
+        fs::write(
+            app2_dir.join("tsconfig.json"),
+            r#"{ "extends": "../base/base.json" }"#,
+        )
+        .unwrap();
+        let root_ts = dir.join("tsconfig.json");
+        fs::write(
+            &root_ts,
+            r#"{
+  "files": [],
+  "references": [{ "path": "./app" }, { "path": "./app2" }]
+}"#,
+        )
+        .unwrap();
+
+        let resolver = TsConfigResolver::new(Some(root_ts));
+        let p1 = resolver.resolve_project_arc(&app1_dir.join("src")).unwrap();
+        let p2 = resolver.resolve_project_arc(&app2_dir.join("src")).unwrap();
+
+        let c1 = crate::utils::path::canonicalize_clean(&app1_dir).unwrap();
+        let c2 = crate::utils::path::canonicalize_clean(&app2_dir).unwrap();
+
+        assert_eq!(p1.base_url.as_deref(), Some(c1.as_path()));
+        assert_eq!(p2.base_url.as_deref(), Some(c2.as_path()));
+
+        let m1 = p1.compiled_paths[0].1[0]
+            .apply(&p1.alias_root_path, "b")
+            .replace('\\', "/");
+        let m2 = p2.compiled_paths[0].1[0]
+            .apply(&p2.alias_root_path, "b")
+            .replace('\\', "/");
+        assert_eq!(
+            m1,
+            format!("{}/src/b", c1.to_string_lossy().replace('\\', "/"))
+        );
+        assert_eq!(
+            m2,
+            format!("{}/src/b", c2.to_string_lossy().replace('\\', "/"))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paths_whole_table_replacement_and_explicit_null_resets() {
+        let dir = make_temp_dir("paths_replace_and_null");
+        let base_dir = dir.join("base");
+        let app_dir = dir.join("app");
+        fs::create_dir_all(base_dir.join("src")).unwrap();
+        fs::create_dir_all(app_dir.join("src")).unwrap();
+
+        let canonical_base = crate::utils::path::canonicalize_clean(&base_dir).unwrap();
+        let base_str = canonical_base.to_string_lossy().replace('\\', "/");
+
+        fs::write(
+            base_dir.join("base.json"),
+            r#"{
+  "compilerOptions": {
+    "baseUrl": "${configDir}",
+    "paths": {
+      "@local/*": ["./src/*"]
+    },
+    "rootDirs": ["${configDir}/src", "${configDir}/gen"],
+    "outDir": "${configDir}/dist",
+    "declarationDir": "${configDir}/types",
+    "outFile": "${configDir}/out.js"
+  },
+  "files": ["${configDir}/src/a.ts"],
+  "include": ["${configDir}/src/**/*"],
+  "exclude": ["${configDir}/ignored"]
+}"#,
+        )
+        .unwrap();
+
+        // Child resets baseUrl, rootDirs, outDir, declarationDir, outFile, files, include, exclude to null.
+        // Without baseUrl, inherited relative paths fall back to base/ (pathsBasePath).
+        let null_ts = app_dir.join("tsconfig.null.json");
+        fs::write(
+            &null_ts,
+            r#"{
+  "extends": "../base/base.json",
+  "compilerOptions": {
+    "baseUrl": null,
+    "rootDirs": null,
+    "outDir": null,
+    "declarationDir": null,
+    "outFile": null
+  },
+  "files": null,
+  "include": null,
+  "exclude": null
+}"#,
+        )
+        .unwrap();
+        let canonical_app = crate::utils::path::canonicalize_clean(&app_dir).unwrap();
+        let proj_null = TsConfigResolver::new(Some(null_ts))
+            .resolve_project_arc(&app_dir)
+            .unwrap();
+        assert_eq!(proj_null.base_url, None);
+        assert!(proj_null.root_dirs.is_empty());
+        assert_eq!(proj_null.out_dir, None);
+        assert_eq!(proj_null.declaration_dir, None);
+        assert_eq!(proj_null.out_file, None);
+        // Top-level files/include/exclude: null preserves parent arrays in TypeScript.
+        assert_eq!(proj_null.files, Some(vec![canonical_app.join("src/a.ts")]));
+        assert_eq!(
+            proj_null.include,
+            Some(vec![canonical_app.join("src/**/*")])
+        );
+        assert_eq!(proj_null.exclude, Some(vec![canonical_app.join("ignored")]));
+        let mapped = proj_null.compiled_paths[0].1[0]
+            .apply(&proj_null.alias_root_path, "b")
+            .replace('\\', "/");
+        assert_eq!(mapped, format!("{}/src/b", base_str));
+
+        // Child clears paths via empty object `{}` or `null`
+        let empty_paths_ts = app_dir.join("tsconfig.empty_paths.json");
+        fs::write(
+            &empty_paths_ts,
+            r#"{ "extends": "../base/base.json", "compilerOptions": { "paths": {} } }"#,
+        )
+        .unwrap();
+        let proj_empty = TsConfigResolver::new(Some(empty_paths_ts))
+            .resolve_project_arc(&app_dir)
+            .unwrap();
+        assert!(proj_empty.paths.is_empty());
+
+        let null_paths_ts = app_dir.join("tsconfig.null_paths.json");
+        fs::write(
+            &null_paths_ts,
+            r#"{ "extends": "../base/base.json", "compilerOptions": { "paths": null } }"#,
+        )
+        .unwrap();
+        let proj_null_paths = TsConfigResolver::new(Some(null_paths_ts))
+            .resolve_project_arc(&app_dir)
+            .unwrap();
+        assert!(proj_null_paths.paths.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn equal_prefix_paths_keep_declaration_order_and_template_targets_normalize_early() {
+        let dir = make_temp_dir("paths_order_and_template_norm");
+        let base_dir = dir.join("base");
+        let app_dir = dir.join("app");
+        fs::create_dir_all(&base_dir).unwrap();
+        fs::create_dir_all(app_dir.join("src")).unwrap();
+
+        let canonical_app = crate::utils::path::canonicalize_clean(&app_dir).unwrap();
+        let app_str = canonical_app.to_string_lossy().replace('\\', "/");
+
+        fs::write(
+            base_dir.join("base.json"),
+            r#"{
+  "compilerOptions": {
+    "paths": {
+      "@eq/*zz": ["${configDir}/first/*"],
+      "@eq/*aa": ["${configDir}/second/*"],
+      "@eq/*a": ["${configDir}/third/*"],
+      "@norm/*": ["${configDir}/src/*/../b"],
+      "@trail": ["${configDir}/src/b/"]
+    }
+  }
+}"#,
+        )
+        .unwrap();
+        let app_ts = app_dir.join("tsconfig.json");
+        fs::write(&app_ts, r#"{ "extends": "../base/base.json" }"#).unwrap();
+
+        let proj = TsConfigResolver::new(Some(app_ts))
+            .resolve_project_arc(&app_dir)
+            .unwrap();
+
+        // Exact patterns sort first, then equal-prefix `@eq/*` entries preserve JSON order.
+        let ordered_keys: Vec<&str> = proj
+            .compiled_paths
+            .iter()
+            .filter_map(|(pat, _)| match pat {
+                CompiledAliasPattern::PrefixSuffix { prefix, suffix } if prefix == "@eq/" => {
+                    Some(suffix.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ordered_keys, vec!["zz", "aa", "a"]);
+
+        let match_target = |req: &str| -> String {
+            for (pat, targets) in &proj.compiled_paths {
+                if let Some(wc) = pat.match_wildcard(req) {
+                    return targets[0]
+                        .apply(&proj.alias_root_path, wc)
+                        .replace('\\', "/");
+                }
+            }
+            panic!("missing pattern for {}", req);
+        };
+        assert_eq!(match_target("@norm/sub/dir"), format!("{}/src/b", app_str));
+        assert_eq!(match_target("@trail"), format!("{}/src/b", app_str));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_dir_solution_rootdirs_does_not_shadow_referenced_paths_or_baseurl() {
+        let dir = make_temp_dir("same_dir_rootdirs_solution");
+        let src_dir = dir.join("src");
+        let gen_dir = dir.join("gen");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&gen_dir).unwrap();
+
+        let root_ts = dir.join("tsconfig.json");
+        let app_ts = dir.join("tsconfig.app.json");
+        fs::write(
+            &root_ts,
+            r#"{
+  "files": [],
+  "references": [{ "path": "./tsconfig.app.json" }],
+  "compilerOptions": {
+    "rootDirs": ["src", "gen"]
+  }
+}"#,
+        )
+        .unwrap();
+        fs::write(
+            &app_ts,
+            r#"{
+  "compilerOptions": {
+    "baseUrl": "./src",
+    "paths": {
+      "@local/*": ["*"]
+    }
+  }
+}"#,
+        )
+        .unwrap();
+
+        let resolver = TsConfigResolver::new(Some(root_ts));
+        let proj = resolver.resolve_project_arc(&src_dir).unwrap();
+        let canonical_src = crate::utils::path::canonicalize_clean(&src_dir).unwrap();
+        let canonical_gen = crate::utils::path::canonicalize_clean(&gen_dir).unwrap();
+
+        assert_eq!(proj.base_url.as_deref(), Some(canonical_src.as_path()));
+        assert!(proj.paths.iter().any(|(k, _)| k == "@local/*"));
+        assert_eq!(proj.root_dirs, vec![canonical_src, canonical_gen]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn references_do_not_expand_configdir_and_trim_preserves_drive_and_unc_roots() {
+        let dir = make_temp_dir("ref_literal_and_roots");
+        let src_dir = dir.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            src_dir.join("tsconfig.json"),
+            r#"{ "compilerOptions": { "paths": { "@ref/*": ["./*"] } } }"#,
+        )
+        .unwrap();
+        let root_ts = dir.join("tsconfig.json");
+        fs::write(
+            &root_ts,
+            r#"{ "files": [], "references": [{ "path": "${configDir}/src" }] }"#,
+        )
+        .unwrap();
+
+        let projects = load_tsconfig_projects(&root_ts);
+        assert_eq!(
+            projects.len(),
+            1,
+            "references[].path should keep ${{configDir}} literal"
+        );
+
+        // Empty string, bare drive prefix, Windows drive roots, and UNC roots
+        assert_eq!(trim_trailing_slash(""), "");
+        assert_eq!(trim_trailing_slash("/"), "/");
+        assert_eq!(trim_trailing_slash("///"), "/");
+        assert_eq!(trim_trailing_slash("C:"), "C:");
+        assert_eq!(trim_trailing_slash("C:/"), "C:/");
+        assert_eq!(trim_trailing_slash("C:///"), "C:/");
+        assert_eq!(trim_trailing_slash("C:/dist/"), "C:/dist");
+        assert_eq!(trim_trailing_slash("//server/share/"), "//server/share");
+
+        // Empty baseUrl resolves to defining config dir; bare drive prefix does not panic
+        let empty_bu_ts = dir.join("tsconfig.empty_bu.json");
+        fs::write(&empty_bu_ts, r#"{ "compilerOptions": { "baseUrl": "" } }"#).unwrap();
+        let proj_empty_bu = TsConfigResolver::new(Some(empty_bu_ts))
+            .resolve_project_arc(&dir)
+            .unwrap();
+        let canonical_dir = crate::utils::path::canonicalize_clean(&dir).unwrap();
+        assert_eq!(
+            proj_empty_bu.base_url.as_deref(),
+            Some(canonical_dir.as_path())
+        );
+
+        let bare_drive_ts = dir.join("tsconfig.bare_drive.json");
+        fs::write(
+            &bare_drive_ts,
+            r#"{ "compilerOptions": { "baseUrl": "C:" } }"#,
+        )
+        .unwrap();
+        let proj_bare_drive = TsConfigResolver::new(Some(bare_drive_ts))
+            .resolve_project_arc(&dir)
+            .unwrap();
+        assert!(proj_bare_drive.base_url.is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn package_extends_respects_tsconfig_field_and_strict_exports() {
+        let dir = make_temp_dir("pkg_extends_exports");
+        let pkg_a = dir.join("node_modules/@org/cfg-a");
+        let pkg_b = dir.join("node_modules/@org/cfg-b/configs");
+        let app_dir = dir.join("app");
+        fs::create_dir_all(&pkg_a).unwrap();
+        fs::create_dir_all(&pkg_b).unwrap();
+        fs::create_dir_all(app_dir.join("src")).unwrap();
+
+        // 1. Package `tsconfig` field beats default `tsconfig.json`
+        fs::write(
+            pkg_a.join("package.json"),
+            r#"{ "name": "@org/cfg-a", "tsconfig": "./custom.json" }"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg_a.join("custom.json"),
+            r#"{ "compilerOptions": { "paths": { "@local/*": ["${configDir}/src/*"] } } }"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg_a.join("tsconfig.json"),
+            r#"{ "compilerOptions": { "paths": { "@local/*": ["${configDir}/wrong/*"] } } }"#,
+        )
+        .unwrap();
+
+        let ts_a = app_dir.join("tsconfig.a.json");
+        fs::write(&ts_a, r#"{ "extends": "@org/cfg-a" }"#).unwrap();
+        let proj_a = TsConfigResolver::new(Some(ts_a))
+            .resolve_project_arc(&app_dir)
+            .unwrap();
+        assert!(proj_a.paths[0].1[0]
+            .replace('\\', "/")
+            .ends_with("/app/src/*"));
+
+        // 2. Package `exports` evaluates active conditions in JSON declaration order,
+        // ignores inactive conditions (`import`, `tsconfig`), supports wildcards, and blocks unexported files.
+        let pkg_b_root = dir.join("node_modules/@org/cfg-b");
+        fs::write(
+            pkg_b_root.join("package.json"),
+            r#"{
+  "name": "@org/cfg-b",
+  "exports": {
+    "./inactive": {
+      "import": "./configs/wrong.json",
+      "tsconfig": "./configs/wrong.json",
+      "default": "./configs/base.json"
+    },
+    "./req-first": {
+      "require": "./configs/base.json",
+      "node": "./configs/wrong.json"
+    },
+    "./node-first": {
+      "node": "./configs/base.json",
+      "require": "./configs/wrong.json"
+    },
+    "./*": "./configs/*.json"
+  }
+}"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg_b.join("base.json"),
+            r#"{ "compilerOptions": { "paths": { "@from-base/*": ["${configDir}/src/*"] } } }"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg_b.join("wrong.json"),
+            r#"{ "compilerOptions": { "paths": { "@from-wrong/*": ["${configDir}/gen/*"] } } }"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg_b.join("extra.json"),
+            r#"{ "compilerOptions": { "paths": { "@from-wild/*": ["${configDir}/src/*"] } } }"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg_b_root.join("secret.json"),
+            r#"{ "compilerOptions": { "paths": { "@secret/*": ["${configDir}/src/*"] } } }"#,
+        )
+        .unwrap();
+
+        for (name, spec) in [
+            ("tsconfig.inactive.json", "@org/cfg-b/inactive"),
+            ("tsconfig.req_first.json", "@org/cfg-b/req-first"),
+            ("tsconfig.node_first.json", "@org/cfg-b/node-first"),
+        ] {
+            let ts_path = app_dir.join(name);
+            fs::write(&ts_path, format!(r#"{{ "extends": "{}" }}"#, spec)).unwrap();
+            let proj = TsConfigResolver::new(Some(ts_path))
+                .resolve_project_arc(&app_dir)
+                .unwrap();
+            assert_eq!(proj.paths[0].0, "@from-base/*", "failed for {}", spec);
+        }
+
+        let ts_wild = app_dir.join("tsconfig.wild.json");
+        fs::write(&ts_wild, r#"{ "extends": "@org/cfg-b/extra" }"#).unwrap();
+        let proj_wild = TsConfigResolver::new(Some(ts_wild))
+            .resolve_project_arc(&app_dir)
+            .unwrap();
+        assert_eq!(proj_wild.paths[0].0, "@from-wild/*");
+
+        // Unexported subpath is blocked (exports maps `./secret` to `./configs/secret.json`, which does not exist,
+        // and must not bypass exports to read root `secret.json`).
+        let ts_secret = app_dir.join("tsconfig.secret.json");
+        fs::write(&ts_secret, r#"{ "extends": "@org/cfg-b/secret" }"#).unwrap();
+        let proj_secret = TsConfigResolver::new(Some(ts_secret))
+            .resolve_project_arc(&app_dir)
+            .unwrap();
+        assert!(proj_secret.paths.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

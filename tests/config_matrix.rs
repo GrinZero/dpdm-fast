@@ -426,7 +426,7 @@ fn config_matrix_tsconfig_extends_array_baseurl_jsonc_and_multi_target_paths() {
   "compilerOptions": {
     "baseUrl": ".",
     "paths": {
-      "@multi/*": ["./missing_dir/*", "./real_dir/*",],
+      "@superseded/*": ["./real_dir/*",],
     },
   },
 }"#,
@@ -437,7 +437,9 @@ fn config_matrix_tsconfig_extends_array_baseurl_jsonc_and_multi_target_paths() {
         r#"{
   "compilerOptions": {
     "paths": {
-      "@exact": ["./exact/target.ts"]
+      "@multi/*": ["./missing_dir/*", "./real_dir/*"],
+      "@exact": ["./exact/target.ts"],
+      "@local/*": ["./src/*"]
     }
   }
 }"#,
@@ -446,13 +448,8 @@ fn config_matrix_tsconfig_extends_array_baseurl_jsonc_and_multi_target_paths() {
         &dir,
         "tsconfig.json",
         r#"{
-  /* multi-extends array (TS 5.0+) */
-  "extends": ["./tsconfig.base1.json", "./tsconfig.base2.json"],
-  "compilerOptions": {
-    "paths": {
-      "@local/*": ["./src/*"]
-    }
-  }
+  /* multi-extends array (TS 5.0+): inherits baseUrl from base1, paths from base2 */
+  "extends": ["./tsconfig.base1.json", "./tsconfig.base2.json"]
 }"#,
     );
     write_file(
@@ -463,7 +460,8 @@ import { a } from '@multi/item';
 import { b } from '@exact';
 import { c } from 'base_mod';
 import { d } from '@local/helper.cjs';
-export const all = [a, b, c, d];
+import { e } from '@superseded/item';
+export const all = [a, b, c, d, e];
 "#,
     );
     write_file(&dir, "real_dir/item.ts", "export const a = 1;\n");
@@ -492,6 +490,7 @@ export const all = [a, b, c, d];
             Some("exact/target.ts"),
             Some("base_mod.ts"),
             Some("src/helper.cts"),
+            None,
         ]
     );
 
@@ -754,6 +753,773 @@ fn progress_bar_upstream_alignment_and_stream_isolation() {
     assert!(out_cfg.status.success());
     let stderr_cfg = String::from_utf8_lossy(&out_cfg.stderr);
     assert!(stderr_cfg.contains("✔ [3/3] Analyze done!"), "got: {:?}", stderr_cfg);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn issue_29_inherited_configdir_paths_detects_circular_and_ignores_base_sentinel() {
+    let dir = temp_dir("issue_29_configdir_repro");
+    write_file(
+        &dir,
+        "base/base.json",
+        r#"{"compilerOptions":{"paths":{"@local/*":["${configDir}/src/*"]}}}"#,
+    );
+    write_file(
+        &dir,
+        "app/tsconfig.json",
+        r#"{"extends":"../base/base.json","include":["src/**/*.ts"]}"#,
+    );
+    write_file(
+        &dir,
+        "app/src/a.ts",
+        "import { b } from '@local/b'; export const a = b;\n",
+    );
+    write_file(&dir, "app/src/b.ts", "import './a'; export const b = 1;\n");
+    // Sentinel file in base config dir should not match when ${configDir} expands to app/
+    write_file(&dir, "base/src/b.ts", "export const b = 'wrong root';\n");
+
+    let out_file = dir.join("out.json");
+    let out = run_dpdm(
+        &[
+            "--tsconfig",
+            "app/tsconfig.json",
+            "--no-progress",
+            "--exit-code",
+            "circular:1",
+            "-o",
+            out_file.to_str().unwrap(),
+            "app/src/a.ts",
+        ],
+        &dir,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "expected exit code 1 for circular dependency; stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let json: Value = serde_json::from_str(&fs::read_to_string(&out_file).unwrap()).unwrap();
+    let deps_a = json["tree"]["app/src/a.ts"].as_array().unwrap();
+    assert_eq!(deps_a.len(), 1);
+    assert_eq!(deps_a[0]["id"].as_str(), Some("app/src/b.ts"));
+    assert_ne!(deps_a[0]["id"].as_str(), Some("base/src/b.ts"));
+    let circulars = json["circulars"].as_array().unwrap();
+    assert_eq!(circulars.len(), 1);
+    assert_eq!(
+        circulars[0],
+        serde_json::json!(["app/src/a.ts", "app/src/b.ts"])
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn configdir_multilevel_extends_fallbacks_baseurl_and_rootdirs_detect_cycles() {
+    let dir = temp_dir("configdir_multilevel_cli");
+
+    write_file(
+        &dir,
+        "grand/base.json",
+        r#"{
+  "compilerOptions": {
+    "baseUrl": "${configDir}/wrong_base",
+    "paths": {
+      "@local/*": ["${configDir}/src/*"],
+      "@fallback/*": ["${configDir}/gen/*", "${configDir}/src/*"],
+      "@backslash/*": ["${configDir}\\src\\*"]
+    },
+    "rootDirs": ["${configDir}/src", "${configDir}/virtual"]
+  }
+}"#,
+    );
+    write_file(
+        &dir,
+        "mid/a.json",
+        r#"{
+  "extends": "../grand/base.json",
+  "compilerOptions": {
+    "baseUrl": "${configDir}/src"
+  }
+}"#,
+    );
+    write_file(
+        &dir,
+        "app/tsconfig.json",
+        r#"{ "extends": "../mid/a.json" }"#,
+    );
+
+    write_file(&dir, "grand/src/b.ts", "export const wrong = 1;\n");
+    write_file(&dir, "mid/src/b.ts", "export const wrong = 2;\n");
+
+    write_file(
+        &dir,
+        "app/src/a.ts",
+        r#"
+import { p } from '@local/b';
+import { f } from '@fallback/fb';
+import { bs } from '@backslash/bs';
+import { bu } from 'bare_from_baseurl';
+import { v } from './virt';
+export const all = [p, f, bs, bu, v];
+"#,
+    );
+    write_file(&dir, "app/src/b.ts", "import './a'; export const p = 1;\n");
+    write_file(&dir, "app/src/fb.ts", "export const f = 2;\n");
+    write_file(&dir, "app/src/bs.ts", "export const bs = 3;\n");
+    write_file(
+        &dir,
+        "app/src/bare_from_baseurl.ts",
+        "export const bu = 4;\n",
+    );
+    write_file(
+        &dir,
+        "app/virtual/virt.ts",
+        "import './a'; export const v = 5;\n",
+    );
+
+    let out_file = dir.join("out.json");
+    let out = run_dpdm(
+        &[
+            "--tsconfig",
+            "app/tsconfig.json",
+            "--no-progress",
+            "--exit-code",
+            "circular:1",
+            "-o",
+            out_file.to_str().unwrap(),
+            "app/src/a.ts",
+        ],
+        &dir,
+    );
+    assert_eq!(out.status.code(), Some(1));
+
+    let json: Value = serde_json::from_str(&fs::read_to_string(&out_file).unwrap()).unwrap();
+    let deps = json["tree"]["app/src/a.ts"].as_array().unwrap();
+    let ids: Vec<Option<&str>> = deps.iter().map(|d| d["id"].as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            Some("app/src/b.ts"),
+            Some("app/src/fb.ts"),
+            Some("app/src/bs.ts"),
+            Some("app/src/bare_from_baseurl.ts"),
+            Some("app/virtual/virt.ts"),
+        ]
+    );
+    assert_eq!(json["circulars"].as_array().unwrap().len(), 2);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tsconfig_paths_whole_table_replacement_and_null_reset_match_ts() {
+    let dir = temp_dir("paths_replace_null_cli");
+
+    write_file(
+        &dir,
+        "base/a.json",
+        r#"{
+  "compilerOptions": {
+    "baseUrl": "${configDir}",
+    "paths": {
+      "@local/*": ["./src/*"]
+    }
+  }
+}"#,
+    );
+    write_file(
+        &dir,
+        "base/b.json",
+        r#"{
+  "compilerOptions": {
+    "paths": {
+      "@other/*": ["${configDir}/src/*"]
+    }
+  }
+}"#,
+    );
+    write_file(
+        &dir,
+        "app/src/a.ts",
+        "import { b } from '@local/b'; export const a = b;\n",
+    );
+    write_file(&dir, "app/src/b.ts", "import './a'; export const b = 1;\n");
+    write_file(&dir, "base/src/b.ts", "export const b = 'base';\n");
+
+    // 1. Child declares `paths: {}` -> clears inherited `@local/*`, no cycle, exits 0
+    write_file(
+        &dir,
+        "app/tsconfig.empty.json",
+        r#"{ "extends": "../base/a.json", "compilerOptions": { "paths": {} } }"#,
+    );
+    let out_empty_json = dir.join("empty.json");
+    let out_empty = run_dpdm(
+        &[
+            "--tsconfig",
+            "app/tsconfig.empty.json",
+            "--no-progress",
+            "--exit-code",
+            "circular:1",
+            "-o",
+            out_empty_json.to_str().unwrap(),
+            "app/src/a.ts",
+        ],
+        &dir,
+    );
+    assert_eq!(out_empty.status.code(), Some(0));
+    let json_empty: Value =
+        serde_json::from_str(&fs::read_to_string(&out_empty_json).unwrap()).unwrap();
+    assert_eq!(json_empty["tree"]["app/src/a.ts"][0]["id"], Value::Null);
+    assert_eq!(json_empty["circulars"], serde_json::json!([]));
+
+    // 2. Later entry in `extends` array replaces `paths` table wholesale -> `@local/*` unresolved
+    write_file(
+        &dir,
+        "app/tsconfig.arr.json",
+        r#"{ "extends": ["../base/a.json", "../base/b.json"] }"#,
+    );
+    let out_arr_json = dir.join("arr.json");
+    let out_arr = run_dpdm(
+        &[
+            "--tsconfig",
+            "app/tsconfig.arr.json",
+            "--no-progress",
+            "--exit-code",
+            "circular:1",
+            "-o",
+            out_arr_json.to_str().unwrap(),
+            "app/src/a.ts",
+        ],
+        &dir,
+    );
+    assert_eq!(out_arr.status.code(), Some(0));
+    let json_arr: Value =
+        serde_json::from_str(&fs::read_to_string(&out_arr_json).unwrap()).unwrap();
+    assert_eq!(json_arr["tree"]["app/src/a.ts"][0]["id"], Value::Null);
+
+    // 3. Child resets inherited `baseUrl` with `null` -> inherited relative `./src/*` resolves to base/src/b.ts (no cycle)
+    write_file(
+        &dir,
+        "app/tsconfig.null_bu.json",
+        r#"{ "extends": "../base/a.json", "compilerOptions": { "baseUrl": null } }"#,
+    );
+    let out_null_json = dir.join("null_bu.json");
+    let out_null = run_dpdm(
+        &[
+            "--tsconfig",
+            "app/tsconfig.null_bu.json",
+            "--no-progress",
+            "--exit-code",
+            "circular:1",
+            "-o",
+            out_null_json.to_str().unwrap(),
+            "app/src/a.ts",
+        ],
+        &dir,
+    );
+    assert_eq!(out_null.status.code(), Some(0));
+    let json_null: Value =
+        serde_json::from_str(&fs::read_to_string(&out_null_json).unwrap()).unwrap();
+    assert_eq!(
+        json_null["tree"]["app/src/a.ts"][0]["id"].as_str(),
+        Some("base/src/b.ts")
+    );
+    assert_eq!(json_null["circulars"], serde_json::json!([]));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wildcard_paths_skip_relative_imports_and_use_best_pattern_only() {
+    let dir = temp_dir("wildcard_relative_and_best_pattern");
+
+    write_file(
+        &dir,
+        "base/base.json",
+        r#"{
+  "compilerOptions": {
+    "paths": {
+      "*": ["${configDir}/gen/*"],
+      "@local/miss": ["${configDir}/missing/file"],
+      "@local/*": ["${configDir}/src/*"],
+      "@eq/*x": ["${configDir}/first/*"],
+      "@eq/*xx": ["${configDir}/second/*"]
+    }
+  }
+}"#,
+    );
+    write_file(
+        &dir,
+        "app/tsconfig.json",
+        r#"{ "extends": "../base/base.json" }"#,
+    );
+    write_file(
+        &dir,
+        "app/src/a.ts",
+        r#"
+import { b } from './b';
+import { m } from '@local/miss';
+import { eq } from '@eq/item_xx';
+export const all = [b, m, eq];
+"#,
+    );
+    write_file(&dir, "app/src/b.ts", "import './a'; export const b = 1;\n");
+    write_file(&dir, "app/src/miss.ts", "export const m = 'wrong';\n");
+    write_file(&dir, "app/gen/b.ts", "export const b = 'acyclic';\n");
+    write_file(&dir, "app/first/item_x.ts", "export const eq = 1;\n");
+    write_file(&dir, "app/second/item_.ts", "export const eq = 2;\n");
+
+    let out_file = dir.join("out.json");
+    let out = run_dpdm(
+        &[
+            "--tsconfig",
+            "app/tsconfig.json",
+            "--no-progress",
+            "--exit-code",
+            "circular:1",
+            "-o",
+            out_file.to_str().unwrap(),
+            "app/src/a.ts",
+        ],
+        &dir,
+    );
+    assert_eq!(out.status.code(), Some(1));
+
+    let json: Value = serde_json::from_str(&fs::read_to_string(&out_file).unwrap()).unwrap();
+    let deps = json["tree"]["app/src/a.ts"].as_array().unwrap();
+    let ids: Vec<Option<&str>> = deps.iter().map(|d| d["id"].as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![Some("app/src/b.ts"), None, Some("app/first/item_x.ts")]
+    );
+    assert_eq!(
+        json["circulars"],
+        serde_json::json!([["app/src/a.ts", "app/src/b.ts"]])
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn same_dir_solution_reference_rootdirs_does_not_shadow_app_paths() {
+    let dir = temp_dir("solution_rootdirs_ref_cli");
+
+    write_file(
+        &dir,
+        "app/tsconfig.json",
+        r#"{
+  "files": [],
+  "references": [{ "path": "./tsconfig.app.json" }],
+  "compilerOptions": {
+    "rootDirs": ["src", "gen"]
+  }
+}"#,
+    );
+    write_file(
+        &dir,
+        "app/tsconfig.app.json",
+        r#"{
+  "compilerOptions": {
+    "baseUrl": "./src",
+    "paths": {
+      "@local/*": ["*"]
+    }
+  }
+}"#,
+    );
+    write_file(
+        &dir,
+        "app/src/a.ts",
+        "import { b } from '@local/b'; export const a = b;\n",
+    );
+    write_file(&dir, "app/src/b.ts", "import './a'; export const b = 1;\n");
+    write_file(&dir, "app/gen/placeholder.ts", "export const g = 1;\n");
+
+    let out_file = dir.join("out.json");
+    let out = run_dpdm(
+        &[
+            "--tsconfig",
+            "app/tsconfig.json",
+            "--no-progress",
+            "--exit-code",
+            "circular:1",
+            "-o",
+            out_file.to_str().unwrap(),
+            "app/src/a.ts",
+        ],
+        &dir,
+    );
+    assert_eq!(out.status.code(), Some(1));
+
+    let json: Value = serde_json::from_str(&fs::read_to_string(&out_file).unwrap()).unwrap();
+    assert_eq!(
+        json["tree"]["app/src/a.ts"][0]["id"].as_str(),
+        Some("app/src/b.ts")
+    );
+    assert_eq!(
+        json["circulars"],
+        serde_json::json!([["app/src/a.ts", "app/src/b.ts"]])
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn package_extends_supports_tsconfig_field_and_strict_exports_cli() {
+    let dir = temp_dir("pkg_extends_cli");
+
+    write_file(
+        &dir,
+        "node_modules/@org/cfg/package.json",
+        r#"{ "name": "@org/cfg", "tsconfig": "./config.json" }"#,
+    );
+    write_file(
+        &dir,
+        "node_modules/@org/cfg/config.json",
+        r#"{"compilerOptions":{"paths":{"@local/*":["${configDir}/src/*"]}}}"#,
+    );
+    write_file(
+        &dir,
+        "node_modules/@org/cfg/tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@local/*":["${configDir}/gen/*"]}}}"#,
+    );
+
+    write_file(
+        &dir,
+        "node_modules/@org/exp/package.json",
+        r#"{
+  "name": "@org/exp",
+  "exports": {
+    "./base": { "import": "./wrong.json", "tsconfig": "./wrong.json", "default": "./config.json" },
+    "./req-first": { "require": "./config.json", "node": "./wrong.json" },
+    "./node-first": { "node": "./config.json", "require": "./wrong.json" }
+  }
+}"#,
+    );
+    write_file(
+        &dir,
+        "node_modules/@org/exp/config.json",
+        r#"{"compilerOptions":{"paths":{"@local/*":["${configDir}/src/*"]}}}"#,
+    );
+    write_file(
+        &dir,
+        "node_modules/@org/exp/wrong.json",
+        r#"{"compilerOptions":{"paths":{"@local/*":["${configDir}/gen/*"]}}}"#,
+    );
+    write_file(
+        &dir,
+        "node_modules/@org/exp/secret.json",
+        r#"{"compilerOptions":{"paths":{"@local/*":["${configDir}/src/*"]}}}"#,
+    );
+
+    write_file(
+        &dir,
+        "app/src/a.ts",
+        "import { b } from '@local/b'; export const a = b;\n",
+    );
+    write_file(&dir, "app/src/b.ts", "import './a'; export const b = 1;\n");
+    write_file(&dir, "app/gen/b.ts", "export const b = 'wrong';\n");
+
+    // 1. Bare `@org/cfg` follows `package.json#tsconfig` over decoy `tsconfig.json`
+    write_file(
+        &dir,
+        "app/tsconfig.cfg.json",
+        r#"{ "extends": "@org/cfg" }"#,
+    );
+    let out1 = run_dpdm(
+        &[
+            "--tsconfig",
+            "app/tsconfig.cfg.json",
+            "--no-progress",
+            "--exit-code",
+            "circular:1",
+            "app/src/a.ts",
+        ],
+        &dir,
+    );
+    assert_eq!(out1.status.code(), Some(1));
+
+    // 2. Conditional exports ignore inactive conditions and follow JSON key declaration order
+    for (file, spec) in [
+        ("app/tsconfig.exp.json", "@org/exp/base"),
+        ("app/tsconfig.req_first.json", "@org/exp/req-first"),
+        ("app/tsconfig.node_first.json", "@org/exp/node-first"),
+    ] {
+        write_file(&dir, file, &format!(r#"{{ "extends": "{}" }}"#, spec));
+        let out_file = dir.join(format!("{}.out.json", spec.replace('/', "_")));
+        let out = run_dpdm(
+            &[
+                "--tsconfig",
+                file,
+                "--no-progress",
+                "--exit-code",
+                "circular:1",
+                "-o",
+                out_file.to_str().unwrap(),
+                "app/src/a.ts",
+            ],
+            &dir,
+        );
+        assert_eq!(out.status.code(), Some(1), "expected cycle for {}", spec);
+        let json: Value = serde_json::from_str(&fs::read_to_string(&out_file).unwrap()).unwrap();
+        assert_eq!(
+            json["tree"]["app/src/a.ts"][0]["id"].as_str(),
+            Some("app/src/b.ts"),
+            "wrong target for {}",
+            spec
+        );
+    }
+
+    // 3. Unexported `@org/exp/secret` does not bypass `exports`
+    write_file(
+        &dir,
+        "app/tsconfig.secret.json",
+        r#"{ "extends": "@org/exp/secret" }"#,
+    );
+    let out3 = run_dpdm(
+        &[
+            "--tsconfig",
+            "app/tsconfig.secret.json",
+            "--no-progress",
+            "--exit-code",
+            "circular:1",
+            "app/src/a.ts",
+        ],
+        &dir,
+    );
+    assert_eq!(out3.status.code(), Some(0));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn empty_baseurl_and_bare_drive_prefix_do_not_break_or_panic() {
+    let dir = temp_dir("empty_baseurl_and_bare_drive");
+    write_file(
+        &dir,
+        "app/src/a.ts",
+        "import { b } from '@local/b'; export const a = b;\n",
+    );
+    write_file(&dir, "app/src/b.ts", "import './a'; export const b = 1;\n");
+
+    // 1. Empty baseUrl resolves against app/ and detects the cycle
+    write_file(
+        &dir,
+        "app/tsconfig.empty_bu.json",
+        r#"{"compilerOptions":{"baseUrl":"","paths":{"@local/*":["./src/*"]}}}"#,
+    );
+    let out_empty_json = dir.join("empty_bu.json");
+    let out_empty = run_dpdm(
+        &[
+            "--tsconfig",
+            "app/tsconfig.empty_bu.json",
+            "--no-progress",
+            "--exit-code",
+            "circular:1",
+            "-o",
+            out_empty_json.to_str().unwrap(),
+            "app/src/a.ts",
+        ],
+        &dir,
+    );
+    assert_eq!(out_empty.status.code(), Some(1));
+    let json_empty: Value =
+        serde_json::from_str(&fs::read_to_string(&out_empty_json).unwrap()).unwrap();
+    assert_eq!(
+        json_empty["tree"]["app/src/a.ts"][0]["id"].as_str(),
+        Some("app/src/b.ts")
+    );
+
+    // 2. Bare Windows drive prefix `C:` does not panic during config parsing
+    write_file(
+        &dir,
+        "app/tsconfig.drive.json",
+        r#"{"compilerOptions":{"baseUrl":"C:"}}"#,
+    );
+    let out_drive = run_dpdm(
+        &[
+            "--tsconfig",
+            "app/tsconfig.drive.json",
+            "--no-progress",
+            "app/src/a.ts",
+        ],
+        &dir,
+    );
+    assert!(
+        out_drive.status.success(),
+        "bare drive baseUrl should not panic; stderr:\n{}",
+        String::from_utf8_lossy(&out_drive.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rootdirs_trailing_sep_boundary_and_configdir_template_normalization_cli() {
+    let dir = temp_dir("rootdirs_sep_and_template_norm_cli");
+
+    write_file(
+        &dir,
+        "base/base.json",
+        r#"{
+  "compilerOptions": {
+    "rootDirs": ["${configDir}/src", "${configDir}/gen"],
+    "paths": {
+      "@norm/*": ["${configDir}/src/*/../b"],
+      "@trail": ["${configDir}/src/b/"]
+    }
+  }
+}"#,
+    );
+    write_file(
+        &dir,
+        "app/tsconfig.json",
+        r#"{ "extends": "../base/base.json" }"#,
+    );
+    write_file(
+        &dir,
+        "app/src/a.ts",
+        r#"
+import r1 from '../src';
+import r2 from '.';
+import r3 from './';
+import { b as b1 } from '@norm/sub/dir';
+import { b as b2 } from '@trail';
+export const all = [r1, r2, r3, b1, b2];
+"#,
+    );
+    write_file(&dir, "app/src/b.ts", "export const b = 1;\n");
+    write_file(&dir, "app/gen/index.ts", "export default 42;\n");
+
+    let out_file = dir.join("out.json");
+    let (_, json) = run_dpdm_json(
+        &[
+            "--tsconfig",
+            "app/tsconfig.json",
+            "--no-tree",
+            "--no-circular",
+            "--no-warning",
+            "app/src/a.ts",
+        ],
+        &dir,
+        &out_file,
+    );
+
+    let deps = json["tree"]["app/src/a.ts"].as_array().unwrap();
+    let ids: Vec<Option<&str>> = deps.iter().map(|d| d["id"].as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            None,
+            None,
+            Some("app/gen/index.ts"),
+            Some("app/src/b.ts"),
+            Some("app/src/b.ts"),
+        ]
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn non_configdir_parent_baseurl_and_paths_match_ts_semantics() {
+    let dir = temp_dir("non_configdir_cli_regression");
+
+    write_file(
+        &dir,
+        "base/base.json",
+        r#"{
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@shared/*": ["shared/*"]
+    }
+  }
+}"#,
+    );
+    write_file(&dir, "base/shared/s.ts", "export const s = 1;\n");
+    write_file(&dir, "base/from_bu.ts", "export const bu = 2;\n");
+    write_file(&dir, "app/src/b.ts", "export const b = 3;\n");
+    write_file(
+        &dir,
+        "app/src/a.ts",
+        r#"
+import { s } from '@shared/s';
+import { bu } from 'from_bu';
+import { b } from '@local/b';
+export const all = [s, bu, b];
+"#,
+    );
+
+    // 1. Child omits `paths` -> inherits parent's relative `@shared/*` and `baseUrl: "."` against `base/`
+    write_file(
+        &dir,
+        "app/tsconfig.inherit.json",
+        r#"{ "extends": "../base/base.json" }"#,
+    );
+    let out_inherit = dir.join("inherit.json");
+    let (_, json_inherit) = run_dpdm_json(
+        &[
+            "--tsconfig",
+            "app/tsconfig.inherit.json",
+            "--no-tree",
+            "--no-circular",
+            "--no-warning",
+            "app/src/a.ts",
+        ],
+        &dir,
+        &out_inherit,
+    );
+    let ids_inherit: Vec<Option<&str>> = json_inherit["tree"]["app/src/a.ts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_str())
+        .collect();
+    assert_eq!(
+        ids_inherit,
+        vec![Some("base/shared/s.ts"), Some("base/from_bu.ts"), None]
+    );
+
+    // 2. Child declares `paths` -> replaces parent's `paths` while keeping inherited `baseUrl`
+    write_file(
+        &dir,
+        "app/tsconfig.override.json",
+        r#"{
+  "extends": "../base/base.json",
+  "compilerOptions": {
+    "paths": {
+      "@local/*": ["${configDir}/src/*"]
+    }
+  }
+}"#,
+    );
+    let out_override = dir.join("override.json");
+    let (_, json_override) = run_dpdm_json(
+        &[
+            "--tsconfig",
+            "app/tsconfig.override.json",
+            "--no-tree",
+            "--no-circular",
+            "--no-warning",
+            "app/src/a.ts",
+        ],
+        &dir,
+        &out_override,
+    );
+    let ids_override: Vec<Option<&str>> = json_override["tree"]["app/src/a.ts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_str())
+        .collect();
+    assert_eq!(
+        ids_override,
+        vec![None, Some("base/from_bu.ts"), Some("app/src/b.ts")]
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -13,6 +13,24 @@ use crate::utils::tsconfig::{TsConfigProject, TsConfigResolver};
 const NODE_DEFAULT_EXTS: [&str; 3] = [".js", ".json", ".node"];
 
 #[inline]
+fn is_relative_module_request(request: &str) -> bool {
+    if let Some(rest) = request.strip_prefix('.') {
+        if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') {
+            return true;
+        }
+        if let Some(rest2) = rest.strip_prefix('.') {
+            return rest2.is_empty() || rest2.starts_with('/') || rest2.starts_with('\\');
+        }
+    }
+    false
+}
+
+#[inline]
+fn has_trailing_sep(request: &str) -> bool {
+    request.ends_with('/') || (cfg!(windows) && request.ends_with('\\'))
+}
+
+#[inline]
 fn nodenext_ts_fallbacks(stem: &str) -> Option<(&str, &'static [&'static str])> {
     if let Some(base) = stem.strip_suffix(".js") {
         Some((base, &[".ts", ".tsx"]))
@@ -361,6 +379,31 @@ impl FastResolver {
         None
     }
 
+    fn resolve_via_root_dirs(
+        &self,
+        project: &TsConfigProject,
+        dir: &Path,
+        request: &str,
+        candidate: &Path,
+        extensions: &[String],
+    ) -> Option<String> {
+        let trailing_sep = has_trailing_sep(request);
+        let mut candidates = project.root_dir_candidates(candidate, trailing_sep);
+        if candidates.is_empty() {
+            let canonical_dir = self.fs_cache.canonicalize(dir);
+            if canonical_dir != dir {
+                let canonical_candidate = fast_join_path(&canonical_dir, request);
+                candidates = project.root_dir_candidates(&canonical_candidate, trailing_sep);
+            }
+        }
+        for alt in candidates {
+            if let Some(resolved) = self.append_suffix_canonical(&alt, extensions) {
+                return Some(resolved);
+            }
+        }
+        None
+    }
+
     /// Ultra-fast resolution using a pre-fetched `DirResolveCtx`.
     #[inline]
     pub fn resolve_in_ctx(
@@ -387,7 +430,7 @@ impl FastResolver {
         request: &str,
         extensions: &[String],
     ) -> Option<String> {
-        let is_relative = request.starts_with('.');
+        let is_relative = is_relative_module_request(request);
         let is_absolute = if cfg!(unix) {
             request.starts_with('/')
         } else {
@@ -396,7 +439,7 @@ impl FastResolver {
 
         // 1. Try tsconfig paths & baseUrl resolution for current file's context
         if let Some(project) = &dir_ctx.ts_project {
-            if (!is_relative || project.has_dot_alias) && project.may_match_any_alias(request) {
+            if !is_relative && project.may_match_any_alias(request) {
                 for (pattern, targets) in &project.compiled_paths {
                     if let Some(wildcard) = pattern.match_wildcard(request) {
                         for target in targets {
@@ -407,6 +450,7 @@ impl FastResolver {
                                 return Some(resolved);
                             }
                         }
+                        break;
                     }
                 }
             }
@@ -450,12 +494,47 @@ impl FastResolver {
                     && !stem.as_bytes().contains(&b'\\')
                 {
                     if let Some(ref entries) = dir_ctx.dir_entries {
-                        return self.probe_in_dir(&dir_ctx.dir, entries, stem, extensions, None);
+                        if let Some(resolved) =
+                            self.probe_in_dir(&dir_ctx.dir, entries, stem, extensions, None)
+                        {
+                            return Some(resolved);
+                        }
+                        if let Some(project) = &dir_ctx.ts_project {
+                            if !project.root_dirs.is_empty() {
+                                let candidate = fast_join_path(&dir_ctx.dir, request);
+                                if let Some(resolved) = self.resolve_via_root_dirs(
+                                    project,
+                                    &dir_ctx.dir,
+                                    request,
+                                    &candidate,
+                                    extensions,
+                                ) {
+                                    return Some(resolved);
+                                }
+                            }
+                        }
+                        return None;
                     }
                 }
             }
             let new_path = fast_join_path(&dir_ctx.dir, request);
-            return self.append_suffix_canonical(&new_path.to_string_lossy(), extensions);
+            if let Some(resolved) =
+                self.append_suffix_canonical(&new_path.to_string_lossy(), extensions)
+            {
+                return Some(resolved);
+            }
+            if let Some(project) = &dir_ctx.ts_project {
+                if !project.root_dirs.is_empty() {
+                    return self.resolve_via_root_dirs(
+                        project,
+                        &dir_ctx.dir,
+                        request,
+                        &new_path,
+                        extensions,
+                    );
+                }
+            }
+            return None;
         }
 
         // 4. Node builtin fast check (before walking node_modules)
@@ -522,12 +601,11 @@ pub async fn simple_resolver(
     extensions: &[String],
     tsconfig_resolver: Option<&TsConfigResolver>,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let is_relative = is_relative_module_request(request);
     if let Some(ts_resolver) = tsconfig_resolver {
         let ctx_path = Path::new(context);
         if let Some(project) = ts_resolver.resolve_project_arc(ctx_path) {
-            if (!request.starts_with('.') || project.has_dot_alias)
-                && project.may_match_any_alias(request)
-            {
+            if !is_relative && project.may_match_any_alias(request) {
                 for (pattern, targets) in &project.compiled_paths {
                     if let Some(wc) = pattern.match_wildcard(request) {
                         for target in targets {
@@ -536,12 +614,13 @@ pub async fn simple_resolver(
                                 return Ok(Some(resolved));
                             }
                         }
+                        break;
                     }
                 }
             }
 
             if let Some(base_url) = &project.base_url {
-                if !request.starts_with('.') && !Path::new(request).is_absolute() {
+                if !is_relative && !Path::new(request).is_absolute() {
                     let root_joined = join_paths(&[base_url.as_path(), Path::new(request)]);
                     if let Some(resolved) =
                         append_suffix(&root_joined.to_string_lossy(), extensions).await?
@@ -557,9 +636,28 @@ pub async fn simple_resolver(
         return append_suffix(request, extensions).await;
     }
 
-    if request.starts_with('.') {
+    if is_relative {
         let new_path = join_paths(&[context, request]);
-        return append_suffix(&new_path.to_string_lossy(), extensions).await;
+        if let Some(resolved) = append_suffix(&new_path.to_string_lossy(), extensions).await? {
+            return Ok(Some(resolved));
+        }
+        if let Some(ts_resolver) = tsconfig_resolver {
+            let ctx_path = Path::new(context);
+            if let Some(project) = ts_resolver.resolve_project_arc(ctx_path) {
+                if !project.root_dirs.is_empty() {
+                    let canonical_ctx = crate::utils::path::canonicalize_clean(ctx_path)
+                        .unwrap_or_else(|_| ctx_path.to_path_buf());
+                    let candidate = fast_join_path(&canonical_ctx, request);
+                    let trailing_sep = has_trailing_sep(request);
+                    for alt in project.root_dir_candidates(&candidate, trailing_sep) {
+                        if let Some(resolved) = append_suffix(&alt, extensions).await? {
+                            return Ok(Some(resolved));
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(None);
     }
 
     if is_builtin(request) {
