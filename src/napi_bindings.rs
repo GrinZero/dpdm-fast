@@ -14,7 +14,7 @@ use crate::utils::pretty::{
 use crate::utils::resolver::FastResolver;
 use crate::utils::shorten::shorten_tree as rs_shorten_tree;
 use crate::utils::tree::{
-    get_package_name as rs_get_package_name,
+    canonical_tree_keys, get_package_name as rs_get_package_name,
     group_circulars_by_package as rs_group_circulars_by_package,
     group_dependency_tree_by_package as rs_group_dependency_tree_by_package,
     group_entries_by_package as rs_group_entries_by_package, parse_circular_ordered,
@@ -143,25 +143,41 @@ fn dep_to_js_object(env: &Env, dep: &Dependency) -> Result<JsObject> {
     Ok(obj)
 }
 
-fn tree_to_js_object(env: &Env, tree: &DependencyTree) -> Result<JsObject> {
+fn tree_to_js_object_with_keys(
+    env: &Env,
+    tree: &DependencyTree,
+    keys: &[&str],
+) -> Result<JsObject> {
     let mut out = env.create_object()?;
-    let mut keys: Vec<&String> = tree.keys().collect();
-    keys.sort_unstable();
-    for key in keys {
+    for &key in keys {
         match tree[key].as_ref() {
             None => {
-                out.set_named_property(key.as_str(), env.get_null()?)?;
+                out.set_named_property(key, env.get_null()?)?;
             }
             Some(deps) => {
                 let mut arr = env.create_array_with_length(deps.len())?;
                 for (i, dep) in deps.iter().enumerate() {
                     arr.set_element(i as u32, dep_to_js_object(env, dep)?)?;
                 }
-                out.set_named_property(key.as_str(), arr)?;
+                out.set_named_property(key, arr)?;
             }
         }
     }
     Ok(out)
+}
+
+fn tree_to_js_object(env: &Env, tree: &DependencyTree) -> Result<JsObject> {
+    let keys = canonical_tree_keys(tree, &[]);
+    tree_to_js_object_with_keys(env, tree, &keys)
+}
+
+fn tree_to_js_object_ordered(
+    env: &Env,
+    tree: &DependencyTree,
+    entries: &[String],
+) -> Result<JsObject> {
+    let keys = canonical_tree_keys(tree, entries);
+    tree_to_js_object_with_keys(env, tree, &keys)
 }
 
 fn js_object_to_dep(obj: &JsObject) -> Result<Dependency> {
@@ -279,13 +295,13 @@ pub struct ParseTreeTask {
 }
 
 impl Task for ParseTreeTask {
-    type Output = DependencyTree;
+    type Output = (DependencyTree, Vec<String>);
     type JsValue = JsObject;
 
     fn compute(&mut self) -> Result<Self::Output> {
         let res = try_parse_dependency_tree_sync(&self.entries, &self.options)
             .map_err(Error::from_reason)?;
-        Ok(res.tree)
+        Ok((res.tree, res.entries))
     }
 
     fn resolve(&mut self, env: Env, output: Self::Output) -> Result<Self::JsValue> {
@@ -294,7 +310,8 @@ impl Task for ParseTreeTask {
             bridge.cleanup(&env);
             drain_res?;
         }
-        tree_to_js_object(&env, &output)
+        let (tree, entries) = output;
+        tree_to_js_object_ordered(&env, &tree, &entries)
     }
 
     fn reject(&mut self, env: Env, err: Error) -> Result<Self::JsValue> {

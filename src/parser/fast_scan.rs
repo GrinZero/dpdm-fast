@@ -171,12 +171,14 @@ pub fn scan_dependencies<'a>(
         return ScanOutcome::Deps(Vec::new());
     }
 
-    let do_transform = transform && is_ts_file_ext(file_path);
+    let is_ts = is_ts_file_ext(file_path);
+    let do_transform = transform && is_ts;
     let has_ignore = memmem::find(bytes, b"@dpdm-ignore").is_some();
 
     let mut scanner = FastScanner {
         bytes,
         pos: 0,
+        is_ts,
         do_transform,
         skip_dynamic_imports,
         has_ignore,
@@ -254,6 +256,7 @@ pub fn scan_dependencies<'a>(
 struct FastScanner<'a> {
     bytes: &'a [u8],
     pos: usize,
+    is_ts: bool,
     do_transform: bool,
     skip_dynamic_imports: bool,
     has_ignore: bool,
@@ -785,12 +788,17 @@ impl<'a> FastScanner<'a> {
                 let next = self.bytes[self.pos];
                 if next == b'(' {
                     if !self.in_type_annotation && !self.in_implements() {
-                        // `typeof import(...)` or generic type arg `fn<import(...)>()`
-                        // can be a type query or a value expression. Let SWC distinguish
-                        // them under -T.
-                        if self.do_transform
-                            && (self.prev_word == b"typeof" || self.prev_tok == TokKind::Lt)
-                        {
+                        // In TypeScript files, `import(...)` can be either a type-position
+                        // `TSImportType` / `typeof import(...)` query (not a runtime import)
+                        // or an expression-level dynamic `import(...)` call. Unless preceded
+                        // by an unambiguous expression-only keyword, defer to SWC so type
+                        // queries are never misclassified as `DynamicImport` (with or without `-T`).
+                        let is_unambiguous_expr_import = self.prev_tok == TokKind::Keyword
+                            && matches!(
+                                self.prev_word,
+                                b"return" | b"await" | b"yield" | b"throw"
+                            );
+                        if self.is_ts && !is_unambiguous_expr_import {
                             return Err(());
                         }
                         let ignored = had_pending_ignore || had_stmt_ignore;
@@ -2640,6 +2648,30 @@ export const guide = wrap((kind) => {
             scan_dependencies(
                 "export const result = typeof import('./runtime');",
                 "example.ts",
+                true,
+                false
+            ),
+            ScanOutcome::FallbackToSwc
+        ));
+
+        // Without -T, type-position `typeof import(...)` and `import(...)` queries in TS files
+        // must also fall back to SWC instead of being misclassified as DynamicImport.
+        assert!(matches!(
+            scan_dependencies(
+                "export interface Options { store?: typeof import('./store').store }\nexport const key = 1;",
+                "handler.ts",
+                false,
+                false
+            ),
+            ScanOutcome::FallbackToSwc
+        ));
+
+        // Generic type arguments containing `import(...)` after a comma must defer to SWC
+        // even under -T.
+        assert!(matches!(
+            scan_dependencies(
+                "export const x = fn<string, import('./store').Store>();",
+                "generic.ts",
                 true,
                 false
             ),

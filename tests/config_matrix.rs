@@ -295,6 +295,27 @@ export const ok = [r];
 "#,
         ),
         (
+            "dpdm_ignore_exported_dynamic_imports_and_require",
+            "ignore_export_dyn.ts",
+            r#"
+// @dpdm-ignore
+export const load = import('./ignored-direct');
+// @dpdm-ignore
+export const loadTyped: Promise<unknown> = import('./ignored-typed');
+// @dpdm-ignore
+export const loadArrow = () => import('./ignored-arrow');
+// @dpdm-ignore
+export const cjs = require('./ignored-cjs');
+// @dpdm-ignore
+export default import('./ignored-default');
+export const inlineIgnored = /* @dpdm-ignore */ import('./ignored-inline');
+export const kept = import('./kept-dyn');
+export const keptBlock = () => {
+  return import('./kept-block');
+};
+"#,
+        ),
+        (
             "declare_enum_namespace_fallback",
             "ambient.ts",
             r#"
@@ -314,6 +335,23 @@ export enum MyEnum {
             r#"
 import './a';
 const unclosed = "oops
+"#,
+        ),
+        (
+            "typeof_import_type_queries_vs_runtime_dynamic_imports",
+            "typeof_import_cases.ts",
+            r#"
+export interface Options { store?: typeof import('./store').store }
+export type A = import('./store').Store;
+export type B = typeof import('./store').store;
+export const valAnnot: import('./store').Store = {} as unknown as typeof import('./store').store;
+export const valSat = {} satisfies import('./store').Store;
+export function fn<T = import('./store').Store>(a: import('./store').Store): typeof import('./store').store { return a as never; }
+export const genericCall = fn<string, import('./store').Store>({} as never);
+export const realTypeofExpr = typeof import('./runtime-typeof');
+export const realArrowDynamic = () => import('./runtime-arrow');
+export async function realReturnDynamic() { return import('./runtime-return'); }
+export async function realAwaitDynamic() { return await import('./runtime-await'); }
 "#,
         ),
         (
@@ -1431,7 +1469,7 @@ fn same_dir_referenced_projects_isolate_rootdirs_groups_on_duplicate_filenames()
     );
     assert_eq!(
         json["circulars"],
-        serde_json::json!([["gen-test/fixture.ts", "tests/a.ts"]])
+        serde_json::json!([["tests/a.ts", "gen-test/fixture.ts"]])
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -1741,7 +1779,7 @@ fn shared_source_root_referenced_projects_resolve_rootdirs_by_include_and_files_
     );
     assert_eq!(
         json["circulars"],
-        serde_json::json!([["gen-test/tests/fixture.ts", "src/tests/a.ts"]])
+        serde_json::json!([["src/tests/a.ts", "gen-test/tests/fixture.ts"]])
     );
     let _ = fs::remove_dir_all(&dir);
 
@@ -1822,7 +1860,7 @@ fn shared_source_root_referenced_projects_resolve_rootdirs_by_include_and_files_
     );
     assert_eq!(
         json_b["circulars"],
-        serde_json::json!([["gen-test/fixture.ts", "src/test.ts"]])
+        serde_json::json!([["src/test.ts", "gen-test/fixture.ts"]])
     );
     let _ = fs::remove_dir_all(&dir_same);
 
@@ -1910,7 +1948,7 @@ fn shared_source_root_referenced_projects_resolve_rootdirs_by_include_and_files_
     );
     assert_eq!(
         json_c["circulars"],
-        serde_json::json!([["gen-test/tests/fixture.ts", "src/tests/a.ts"]])
+        serde_json::json!([["src/tests/a.ts", "gen-test/tests/fixture.ts"]])
     );
     let _ = fs::remove_dir_all(&dir_excl);
 
@@ -2000,7 +2038,7 @@ fn shared_source_root_referenced_projects_resolve_rootdirs_by_include_and_files_
     );
     assert_eq!(
         json_d["circulars"],
-        serde_json::json!([["gen-fixtures/tests/.fixtures/fixture.ts", "src/tests/.fixtures/a.ts"]])
+        serde_json::json!([["src/tests/.fixtures/a.ts", "gen-fixtures/tests/.fixtures/fixture.ts"]])
     );
     let _ = fs::remove_dir_all(&dir_hidden);
 }

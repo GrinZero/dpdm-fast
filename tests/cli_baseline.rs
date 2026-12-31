@@ -309,18 +309,249 @@ fn transform_keeps_tsx_component_edge_inside_switch_case_in_callback() {
 #[test]
 fn transform_distinguishes_type_queries_from_runtime_imports() {
     let entry = "fixtures/ts-syntax/typeof-import.ts";
-    let path = temp_json_path("typeof_import");
-    let output = run_dpdm(
-        &[entry, "-T", "--no-progress", "-o", path.to_str().unwrap()],
-        &repo_root(),
-    );
-    assert!(output.status.success(), "{:?}", output);
-    let json: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    let _ = fs::remove_file(&path);
-    let edges = json["tree"][entry].as_array().unwrap();
-    assert_eq!(edges.len(), 1, "{json}");
-    assert_eq!(edges[0]["id"], "fixtures/ts-syntax/runtime.ts");
-    assert_eq!(edges[0]["kind"], "DynamicImport");
+    for transform in [false, true] {
+        let path = temp_json_path(if transform {
+            "typeof_import_t"
+        } else {
+            "typeof_import_no_t"
+        });
+        let mut args = vec![entry, "--no-progress", "-o", path.to_str().unwrap()];
+        if transform {
+            args.push("-T");
+        }
+        let output = run_dpdm(&args, &repo_root());
+        assert!(output.status.success(), "transform={transform}: {:?}", output);
+        let json: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let _ = fs::remove_file(&path);
+        let edges = json["tree"][entry].as_array().unwrap();
+        assert_eq!(edges.len(), 1, "transform={transform}: {json}");
+        assert_eq!(edges[0]["id"], "fixtures/ts-syntax/runtime.ts");
+        assert_eq!(edges[0]["kind"], "DynamicImport");
+    }
+}
+
+#[test]
+fn issue_31_typeof_import_type_query_vs_dynamic_import_cli_parity() {
+    // 1. Minimal repro from issue #31: type query `typeof import('./store').store` adds no edge
+    // and exits 0 both without -T and with -T.
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir_type_only = std::env::temp_dir().join(format!(
+        "dpdm_fast_issue_31_type_query_{}_{}",
+        std::process::id(),
+        id
+    ));
+    let _ = fs::remove_dir_all(&dir_type_only);
+    fs::create_dir_all(&dir_type_only).unwrap();
+
+    fs::write(
+        dir_type_only.join("handler.ts"),
+        "export interface Options { store?: typeof import('./store').store }\nexport const key = 1;\n",
+    )
+    .unwrap();
+    fs::write(
+        dir_type_only.join("store.ts"),
+        "import { key } from './handler';\nexport const store = { key };\n",
+    )
+    .unwrap();
+
+    for transform in [false, true] {
+        let out_path = dir_type_only.join(format!("out_{transform}.json"));
+        let mut args = vec![
+            "--no-tree",
+            "--warning=false",
+            "--no-progress",
+            "--exit-code",
+            "circular:1",
+            "-o",
+            out_path.to_str().unwrap(),
+            "./store.ts",
+        ];
+        if transform {
+            args.push("-T");
+        }
+        let output = run_dpdm(&args, &dir_type_only);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "type query repro should exit 0 (transform={transform})\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let json: Value = serde_json::from_slice(&fs::read(&out_path).unwrap()).unwrap();
+        assert_eq!(json["tree"]["handler.ts"], serde_json::json!([]), "{json}");
+        assert_eq!(json["circulars"], serde_json::json!([]), "{json}");
+    }
+    let _ = fs::remove_dir_all(&dir_type_only);
+
+    // 2. Real expression-level dynamic `import('./store')` produces a DynamicImport edge,
+    // a cycle `store.ts -> handler.ts`, and exits 1 both without -T and with -T.
+    let id2 = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir_dyn = std::env::temp_dir().join(format!(
+        "dpdm_fast_issue_31_dynamic_{}_{}",
+        std::process::id(),
+        id2
+    ));
+    let _ = fs::remove_dir_all(&dir_dyn);
+    fs::create_dir_all(&dir_dyn).unwrap();
+
+    fs::write(
+        dir_dyn.join("handler.ts"),
+        "export const key = 1;\nexport const loadStore = () => import('./store');\n",
+    )
+    .unwrap();
+    fs::write(
+        dir_dyn.join("store.ts"),
+        "import { key } from './handler';\nexport const store = { key };\n",
+    )
+    .unwrap();
+
+    for transform in [false, true] {
+        let out_path = dir_dyn.join(format!("out_{transform}.json"));
+        let mut args = vec![
+            "--no-tree",
+            "--warning=false",
+            "--no-progress",
+            "--exit-code",
+            "circular:1",
+            "-o",
+            out_path.to_str().unwrap(),
+            "./store.ts",
+        ];
+        if transform {
+            args.push("-T");
+        }
+        let output = run_dpdm(&args, &dir_dyn);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "expression dynamic import should exit 1 (transform={transform})"
+        );
+        let json: Value = serde_json::from_slice(&fs::read(&out_path).unwrap()).unwrap();
+        let handler_deps = json["tree"]["handler.ts"].as_array().unwrap();
+        assert_eq!(handler_deps.len(), 1, "{json}");
+        assert_eq!(handler_deps[0]["kind"], "DynamicImport");
+        assert_eq!(handler_deps[0]["id"], "store.ts");
+        assert_eq!(
+            json["circulars"],
+            serde_json::json!([["store.ts", "handler.ts"]])
+        );
+    }
+    let _ = fs::remove_dir_all(&dir_dyn);
+
+    // 3. File containing BOTH a type-query `typeof import('./store').store` AND a real
+    // expression-level dynamic `import('./runtime')`: only the runtime dynamic import is recorded.
+    let id3 = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir_mixed = std::env::temp_dir().join(format!(
+        "dpdm_fast_issue_31_mixed_{}_{}",
+        std::process::id(),
+        id3
+    ));
+    let _ = fs::remove_dir_all(&dir_mixed);
+    fs::create_dir_all(&dir_mixed).unwrap();
+
+    fs::write(
+        dir_mixed.join("handler.ts"),
+        "export interface Options { store?: typeof import('./store').store }\nexport const key = 1;\nexport const loadRuntime = () => import('./runtime');\n",
+    )
+    .unwrap();
+    fs::write(
+        dir_mixed.join("store.ts"),
+        "import { key } from './handler';\nexport const store = { key };\n",
+    )
+    .unwrap();
+    fs::write(
+        dir_mixed.join("runtime.ts"),
+        "import { key } from './handler';\nexport const runtime = { key };\n",
+    )
+    .unwrap();
+
+    for transform in [false, true] {
+        let out_path = dir_mixed.join(format!("out_{transform}.json"));
+        let mut args = vec![
+            "--no-tree",
+            "--warning=false",
+            "--no-progress",
+            "--exit-code",
+            "circular:1",
+            "-o",
+            out_path.to_str().unwrap(),
+            "./store.ts",
+        ];
+        if transform {
+            args.push("-T");
+        }
+        let output = run_dpdm(&args, &dir_mixed);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "mixed file with real runtime cycle should exit 1 (transform={transform})"
+        );
+        let json: Value = serde_json::from_slice(&fs::read(&out_path).unwrap()).unwrap();
+        let handler_deps = json["tree"]["handler.ts"].as_array().unwrap();
+        assert_eq!(handler_deps.len(), 1, "only runtime import should exist: {json}");
+        assert_eq!(handler_deps[0]["kind"], "DynamicImport");
+        assert_eq!(handler_deps[0]["id"], "runtime.ts");
+        assert_eq!(
+            json["circulars"],
+            serde_json::json!([["handler.ts", "runtime.ts"]]),
+            "store.ts must not be part of the cycle: {json}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir_mixed);
+}
+
+#[test]
+fn issue_31_dpdm_ignore_on_exported_dynamic_import_with_and_without_transform() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "dpdm_fast_issue_31_ignore_export_dyn_{}_{}",
+        std::process::id(),
+        id
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    fs::write(
+        dir.join("main.ts"),
+        "export const key = 1;\n// @dpdm-ignore\nexport const load = import('./feature');\n// @dpdm-ignore\nexport const loadArrow = () => import('./feature');\n// @dpdm-ignore\nexport default import('./feature');\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("feature.ts"),
+        "import { key } from './main';\nexport const feature = { key };\n",
+    )
+    .unwrap();
+
+    for transform in [false, true] {
+        let out_path = dir.join(format!("out_{transform}.json"));
+        let mut args = vec![
+            "--no-tree",
+            "--warning=false",
+            "--no-progress",
+            "--exit-code",
+            "circular:1",
+            "-o",
+            out_path.to_str().unwrap(),
+            "./main.ts",
+            "./feature.ts",
+        ];
+        if transform {
+            args.push("-T");
+        }
+        let output = run_dpdm(&args, &dir);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "@dpdm-ignore on exported dynamic import should exit 0 (transform={transform})\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let json: Value = serde_json::from_slice(&fs::read(&out_path).unwrap()).unwrap();
+        assert_eq!(json["tree"]["main.ts"], serde_json::json!([]), "{json}");
+        assert_eq!(json["circulars"], serde_json::json!([]), "{json}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

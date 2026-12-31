@@ -156,33 +156,35 @@ impl<'c> DependencyCollector<'c> {
                 if let Callee::Import(_) = &call_expr.callee {
                     if let Some(arg) = call_expr.args.first() {
                         if let swc_ecma_ast::Expr::Lit(swc_ecma_ast::Lit::Str(ref s)) = *arg.expr {
-                            let request = s.value.to_string();
-                            if let Some(&id) =
-                                self.collector.dynamic_import_expr_to_id_map.get(&request)
-                            {
-                                self.found_ids.push(id);
-                            } else {
-                                let new_id = self.collector.next_import_id;
-                                self.collector.next_import_id += 1;
+                            if !self.collector.is_dpdm_ignored(call_expr.span, true) {
+                                let request = s.value.to_string();
+                                if let Some(&id) =
+                                    self.collector.dynamic_import_expr_to_id_map.get(&request)
+                                {
+                                    self.found_ids.push(id);
+                                } else {
+                                    let new_id = self.collector.next_import_id;
+                                    self.collector.next_import_id += 1;
 
-                                self.collector
-                                    .dynamic_import_expr_to_id_map
-                                    .insert(request.clone(), new_id);
+                                    self.collector
+                                        .dynamic_import_expr_to_id_map
+                                        .insert(request.clone(), new_id);
 
-                                let local_str = format!("__dynamic_import_{}", new_id);
-                                self.collector
-                                    .import_local_map
-                                    .entry(Atom::from(local_str.as_str()))
-                                    .or_default()
-                                    .push(new_id);
-                                let symbol = ImportSymbol {
-                                    id: new_id,
-                                    local: local_str,
-                                    imported: "*".to_string(),
-                                    source: request,
-                                };
-                                self.collector.imports.push(symbol);
-                                self.found_ids.push(new_id);
+                                    let local_str = format!("__dynamic_import_{}", new_id);
+                                    self.collector
+                                        .import_local_map
+                                        .entry(Atom::from(local_str.as_str()))
+                                        .or_default()
+                                        .push(new_id);
+                                    let symbol = ImportSymbol {
+                                        id: new_id,
+                                        local: local_str,
+                                        imported: "*".to_string(),
+                                        source: request,
+                                    };
+                                    self.collector.imports.push(symbol);
+                                    self.found_ids.push(new_id);
+                                }
                             }
                         }
                     }
@@ -268,6 +270,16 @@ impl<'a> Visit for IdentCollector<'a> {
 }
 
 impl<'c> Visit for DependencyCollector<'c> {
+    fn visit_module_decl(&mut self, decl: &swc_ecma_ast::ModuleDecl) {
+        if self.comments.is_some() {
+            self.stmt_spans.push(decl.span());
+            decl.visit_children_with(self);
+            self.stmt_spans.pop();
+        } else {
+            decl.visit_children_with(self);
+        }
+    }
+
     fn visit_stmt(&mut self, stmt: &swc_ecma_ast::Stmt) {
         if self.comments.is_some() {
             self.stmt_spans.push(stmt.span());

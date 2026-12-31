@@ -108,7 +108,7 @@ fn parse_circular_indexed(
 
         for dep in deps {
             if !skip_dynamic_imports || dep.kind != DependencyKind::DynamicImport {
-                if let Some(dep_id) = dep.id.as_deref() {
+                if let Some(dep_id) = dep.id.as_deref().filter(|s| !s.is_empty()) {
                     if let Some(re) = skipped_regex {
                         edge_buf.clear();
                         edge_buf.push_str(&dep.issuer);
@@ -162,7 +162,82 @@ fn parse_circular_indexed(
     circulars
 }
 
+/// Computes a deterministic, entry-rooted key order for a `DependencyTree`:
+/// 1. Resolved `entries` in caller order (deduplicated; glob matches are pre-sorted).
+/// 2. Transitive dependencies reachable from those entries in iterative, source-order DFS pre-order.
+/// 3. Any remaining keys not reachable from `entries`, sorted lexicographically.
+///
+/// Upstream `dpdm`'s single-visit DFS (`parseCircular`) reports one cycle per DFS back-edge,
+/// so overlapping cycles within an SCC depend on node iteration order. Rooting traversal at
+/// `entries` matches upstream `dpdm` for single/explicit entries while remaining 100% deterministic
+/// across runs, thread counts, and filesystems (including multi-file globs).
+pub fn canonical_tree_keys<'a>(tree: &'a DependencyTree, entries: &[String]) -> Vec<&'a str> {
+    let n = tree.len();
+    if n == 0 {
+        return Vec::new();
+    }
+
+    let mut ordered: Vec<&'a str> = Vec::with_capacity(n);
+    let mut seen: FxHashSet<&'a str> = FxHashSet::with_capacity_and_hasher(n, Default::default());
+    let mut entry_roots: Vec<&'a str> = Vec::with_capacity(entries.len());
+
+    for entry in entries {
+        if let Some((k, _)) = tree.get_key_value(entry.as_str()) {
+            let ks = k.as_str();
+            if seen.insert(ks) {
+                ordered.push(ks);
+                entry_roots.push(ks);
+            }
+        }
+    }
+
+    let mut stack: Vec<(&'a str, usize)> = Vec::with_capacity(64);
+    for root in entry_roots {
+        stack.push((root, 0));
+        while let Some((u, idx)) = stack.last_mut() {
+            let u_str = *u;
+            let Some(deps) = tree[u_str].as_ref() else {
+                stack.pop();
+                continue;
+            };
+            let mut descended = false;
+            while *idx < deps.len() {
+                let dep_id = deps[*idx].id.as_deref();
+                *idx += 1;
+                if let Some(dep_id) = dep_id.filter(|s| !s.is_empty()) {
+                    if let Some((dk, _)) = tree.get_key_value(dep_id) {
+                        let dks = dk.as_str();
+                        if seen.insert(dks) {
+                            ordered.push(dks);
+                            stack.push((dks, 0));
+                            descended = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !descended {
+                stack.pop();
+            }
+        }
+    }
+
+    if ordered.len() < n {
+        let mut rest: Vec<&'a str> = tree
+            .keys()
+            .map(|s| s.as_str())
+            .filter(|k| !seen.contains(k))
+            .collect();
+        rest.sort_unstable();
+        ordered.extend(rest);
+    }
+
+    ordered
+}
+
 /// Zero-clone, dense integer-indexed DFS circular dependency detector preserving caller key order.
+/// Produces exact identical cycles, count, rotation, and ordering as upstream `parseCircular`
+/// when given an identical ordered `DependencyTree`.
 pub fn parse_circular_ordered(
     entries: &[(String, Option<Vec<Dependency>>)],
     skip_dynamic_imports: bool,
@@ -181,10 +256,12 @@ pub fn parse_circular_ordered(
     parse_circular_indexed(&keys, &nodes, skip_dynamic_imports, skip_imports)
 }
 
-/// Zero-clone, dense integer-indexed DFS circular dependency detector.
-/// Produces exact identical cycles and ordering as upstream `parseCircular`.
-pub fn parse_circular_ref(
+/// Zero-clone, dense integer-indexed DFS circular dependency detector rooted at `entries`.
+/// Uses [`canonical_tree_keys`] so single/explicit entry runs match upstream `dpdm`'s entry-rooted
+/// DFS while multi-file globs remain strictly deterministic across runs and filesystems.
+pub fn parse_circular_with_entries(
     tree: &DependencyTree,
+    entries: &[String],
     skip_dynamic_imports: bool,
     skip_imports: &[SkippedImport],
 ) -> Vec<Vec<String>> {
@@ -193,14 +270,22 @@ pub fn parse_circular_ref(
         return Vec::new();
     }
 
-    let mut keys: Vec<&str> = tree.keys().map(|s| s.as_str()).collect();
-    keys.sort_unstable();
-
+    let keys = canonical_tree_keys(tree, entries);
     let mut nodes: Vec<Option<&[Dependency]>> = Vec::with_capacity(n);
     for &k in &keys {
         nodes.push(tree[k].as_ref().as_deref());
     }
     parse_circular_indexed(&keys, &nodes, skip_dynamic_imports, skip_imports)
+}
+
+/// Zero-clone, dense integer-indexed DFS circular dependency detector using sorted key order
+/// when no entry list is supplied.
+pub fn parse_circular_ref(
+    tree: &DependencyTree,
+    skip_dynamic_imports: bool,
+    skip_imports: &[SkippedImport],
+) -> Vec<Vec<String>> {
+    parse_circular_with_entries(tree, &[], skip_dynamic_imports, skip_imports)
 }
 
 pub fn parse_circular(
@@ -667,6 +752,9 @@ pub fn group_circulars_by_package_cached(
                     packages.push(pkg);
                 }
             }
+            if packages.len() > 1 && packages.first() == packages.last() {
+                packages.pop();
+            }
             packages
         })
         .collect();
@@ -789,5 +877,152 @@ mod tests {
                 "skip \"src/ignored.ts\", issuers: \"src/index.ts\"".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn overlapping_cycles_respect_entry_order_and_dfs_discovery() {
+        // Overlapping 3-node SCC: a -> [b, c], b -> [c], c -> [a, b]
+        let tree = make_tree(vec![
+            (
+                "a.ts",
+                Some(vec![
+                    dep_factory("b.ts", "a.ts"),
+                    dep_factory("c.ts", "a.ts"),
+                ]),
+            ),
+            ("b.ts", Some(vec![dep_factory("c.ts", "b.ts")])),
+            (
+                "c.ts",
+                Some(vec![
+                    dep_factory("a.ts", "c.ts"),
+                    dep_factory("b.ts", "c.ts"),
+                ]),
+            ),
+        ]);
+
+        assert_eq!(
+            canonical_tree_keys(&tree, &["b.ts".into()]),
+            vec!["b.ts", "c.ts", "a.ts"]
+        );
+        assert_eq!(
+            parse_circular_with_entries(&tree, &["b.ts".into()], false, &[]),
+            vec![
+                vec!["b.ts".to_string(), "c.ts".to_string(), "a.ts".to_string()],
+                vec!["c.ts".to_string(), "a.ts".to_string()],
+                vec!["b.ts".to_string(), "c.ts".to_string()],
+            ]
+        );
+
+        assert_eq!(
+            canonical_tree_keys(&tree, &["a.ts".into()]),
+            vec!["a.ts", "b.ts", "c.ts"]
+        );
+        assert_eq!(
+            parse_circular_with_entries(&tree, &["a.ts".into()], false, &[]),
+            vec![
+                vec!["a.ts".to_string(), "b.ts".to_string(), "c.ts".to_string()],
+                vec!["b.ts".to_string(), "c.ts".to_string()],
+            ]
+        );
+
+        assert_eq!(
+            canonical_tree_keys(&tree, &["c.ts".into()]),
+            vec!["c.ts", "a.ts", "b.ts"]
+        );
+        assert_eq!(
+            parse_circular_with_entries(&tree, &["c.ts".into()], false, &[]),
+            vec![
+                vec!["c.ts".to_string(), "a.ts".to_string(), "b.ts".to_string()],
+                vec!["c.ts".to_string(), "a.ts".to_string()],
+            ]
+        );
+
+        // When entry dynamically imports b.ts and dynamic edges are skipped in circular checks,
+        // DFS discovery order still puts b.ts before c.ts and a.ts.
+        let mut with_dyn_entry = tree.clone();
+        with_dyn_entry.insert(
+            "entry.ts".into(),
+            Arc::new(Some(vec![Dependency {
+                issuer: "entry.ts".into(),
+                request: "./b".into(),
+                kind: DependencyKind::DynamicImport,
+                id: Some("b.ts".into()),
+            }])),
+        );
+        assert_eq!(
+            canonical_tree_keys(&with_dyn_entry, &["entry.ts".into()]),
+            vec!["entry.ts", "b.ts", "c.ts", "a.ts"]
+        );
+        assert_eq!(
+            parse_circular_with_entries(&with_dyn_entry, &["entry.ts".into()], true, &[]),
+            vec![
+                vec!["b.ts".to_string(), "c.ts".to_string(), "a.ts".to_string()],
+                vec!["c.ts".to_string(), "a.ts".to_string()],
+                vec!["b.ts".to_string(), "c.ts".to_string()],
+            ]
+        );
+    }
+
+    #[test]
+    fn group_circulars_by_package_collapses_wraparound_and_preserves_intra_package() {
+        let dir = std::env::temp_dir().join(format!(
+            "dpdm_tree_pkg_wraparound_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("packages/pkg-a")).unwrap();
+        std::fs::create_dir_all(dir.join("packages/pkg-b")).unwrap();
+        std::fs::write(
+            dir.join("packages/pkg-a/package.json"),
+            r#"{"name":"@repo/pkg-a"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("packages/pkg-b/package.json"),
+            r#"{"name":"@repo/pkg-b"}"#,
+        )
+        .unwrap();
+
+        let ctx = dir.to_string_lossy().to_string();
+        // Cycle rooted mid-package: a2 -> b -> a1 maps to [pkg-a, pkg-b, pkg-a] -> collapses to [pkg-a, pkg-b]
+        let mid_pkg_cycle = vec![vec![
+            "packages/pkg-a/a2.ts".to_string(),
+            "packages/pkg-b/b.ts".to_string(),
+            "packages/pkg-a/a1.ts".to_string(),
+        ]];
+        assert_eq!(
+            group_circulars_by_package(&mid_pkg_cycle, &ctx),
+            vec![vec!["@repo/pkg-a".to_string(), "@repo/pkg-b".to_string()]]
+        );
+
+        // Combining both starting points deduplicates to a single package cycle
+        let both_rotations = vec![
+            vec![
+                "packages/pkg-a/a1.ts".to_string(),
+                "packages/pkg-a/a2.ts".to_string(),
+                "packages/pkg-b/b.ts".to_string(),
+            ],
+            vec![
+                "packages/pkg-a/a2.ts".to_string(),
+                "packages/pkg-b/b.ts".to_string(),
+                "packages/pkg-a/a1.ts".to_string(),
+            ],
+        ];
+        assert_eq!(
+            group_circulars_by_package(&both_rotations, &ctx),
+            vec![vec!["@repo/pkg-a".to_string(), "@repo/pkg-b".to_string()]]
+        );
+
+        // Intra-package-only cycle still collapses to single-element [pkg-a]
+        let intra = vec![vec![
+            "packages/pkg-a/a1.ts".to_string(),
+            "packages/pkg-a/a2.ts".to_string(),
+        ]];
+        assert_eq!(
+            group_circulars_by_package(&intra, &ctx),
+            vec![vec!["@repo/pkg-a".to_string()]]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

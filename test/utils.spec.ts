@@ -60,10 +60,7 @@ describe('util', () => {
       );
       fs.writeFileSync(path.join(parentDir, 'index.js'), '');
 
-      const nestedDeepDir = path.join(
-        parentDir,
-        'node_modules/dpdm-ut-deep',
-      );
+      const nestedDeepDir = path.join(parentDir, 'node_modules/dpdm-ut-deep');
       fs.mkdirSync(nestedDeepDir, { recursive: true });
       fs.writeFileSync(
         path.join(nestedDeepDir, 'package.json'),
@@ -124,12 +121,12 @@ describe('util', () => {
     const extFixture = path.join(__dirname, '../fixtures/extensions');
     const exts = ['', '.ts', '.mjs', '.js', '.json'];
 
-    expect(
-      await appendSuffix(path.join(extFixture, 'js-file'), exts),
-    ).toBe(path.join(extFixture, 'js-file.js'));
-    expect(
-      await appendSuffix(path.join(extFixture, 'module'), exts),
-    ).toBe(path.join(extFixture, 'module.mjs'));
+    expect(await appendSuffix(path.join(extFixture, 'js-file'), exts)).toBe(
+      path.join(extFixture, 'js-file.js'),
+    );
+    expect(await appendSuffix(path.join(extFixture, 'module'), exts)).toBe(
+      path.join(extFixture, 'module.mjs'),
+    );
     expect(
       await appendSuffix(path.join(extFixture, 'does-not-exist'), exts),
     ).toBeNull();
@@ -241,6 +238,21 @@ describe('util', () => {
         monorepo,
       ),
     ).toEqual([['@repo/cycle-a', '@repo/cycle-b']]);
+
+    // Wrap-around duplicate package when file cycle starts mid-package (a2 -> b -> a1)
+    expect(
+      groupCircularsByPackage(
+        [
+          [
+            'packages/cycle-a/src/other.ts',
+            'packages/cycle-b/src/index.ts',
+            'packages/cycle-a/src/index.ts',
+          ],
+          ['packages/cycle-a/src/index.ts', 'packages/cycle-a/src/other.ts'],
+        ],
+        monorepo,
+      ),
+    ).toEqual([['@repo/cycle-a', '@repo/cycle-b'], ['@repo/cycle-a']]);
 
     expect(
       groupEntriesByPackage(
@@ -440,6 +452,34 @@ describe('util', () => {
       it('Should include the ids involved in the cycle', () => {
         expect(actual[0]).toMatchObject(['start', 'mid', 'left']);
         expect(actual[1]).toMatchObject(['start', 'mid', 'right']);
+      });
+    });
+
+    describe('When tree has overlapping cycles in the same SCC', () => {
+      it('Should match upstream parseCircular traversal order for identical ordered trees', () => {
+        const depsA = [
+          dependencyFactory('b', 'a'),
+          dependencyFactory('c', 'a'),
+        ];
+        const depsB = [dependencyFactory('c', 'b')];
+        const depsC = [
+          dependencyFactory('a', 'c'),
+          dependencyFactory('b', 'c'),
+        ];
+
+        expect(parseCircular({ a: depsA, b: depsB, c: depsC })).toEqual([
+          ['a', 'b', 'c'],
+          ['b', 'c'],
+        ]);
+        expect(parseCircular({ b: depsB, c: depsC, a: depsA })).toEqual([
+          ['b', 'c', 'a'],
+          ['c', 'a'],
+          ['b', 'c'],
+        ]);
+        expect(parseCircular({ c: depsC, a: depsA, b: depsB })).toEqual([
+          ['c', 'a', 'b'],
+          ['c', 'a'],
+        ]);
       });
     });
 
