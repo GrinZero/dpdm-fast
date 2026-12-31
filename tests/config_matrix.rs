@@ -1825,6 +1825,94 @@ fn shared_source_root_referenced_projects_resolve_rootdirs_by_include_and_files_
         serde_json::json!([["gen-test/fixture.ts", "src/test.ts"]])
     );
     let _ = fs::remove_dir_all(&dir_same);
+
+    // Case C: Wildcard directory `exclude: ["**/tests"]` on app project must not steal
+    // `src/tests/a.ts` from a sibling test project using default scope + `rootDirs: ["src", "gen-test"]`.
+    let dir_excl = temp_dir("shared_rootdirs_wildcard_exclude_cli");
+    write_file(
+        &dir_excl,
+        "tsconfig.json",
+        r#"{
+  "files": [],
+  "references": [
+    { "path": "./tsconfig.test.json" },
+    { "path": "./tsconfig.app.json" }
+  ]
+}"#,
+    );
+    write_file(
+        &dir_excl,
+        "tsconfig.test.json",
+        r#"{
+  "compilerOptions": { "rootDirs": ["src", "gen-test"] }
+}"#,
+    );
+    write_file(
+        &dir_excl,
+        "tsconfig.app.json",
+        r#"{
+  "include": ["src"],
+  "exclude": ["**/tests"],
+  "compilerOptions": { "rootDirs": ["src", "gen-app"] }
+}"#,
+    );
+    write_file(
+        &dir_excl,
+        "src/app/a.ts",
+        "import { f } from './fixture'; export const a = f;\n",
+    );
+    write_file(
+        &dir_excl,
+        "src/tests/a.ts",
+        "import { f } from './fixture'; export const t = f;\n",
+    );
+    write_file(
+        &dir_excl,
+        "gen-app/app/fixture.ts",
+        "export const f = 'app';\n",
+    );
+    // Decoy file under gen-app/tests/ must NOT be chosen for src/tests/a.ts
+    write_file(
+        &dir_excl,
+        "gen-app/tests/fixture.ts",
+        "export const f = 'wrong-app-gen';\n",
+    );
+    write_file(
+        &dir_excl,
+        "gen-test/tests/fixture.ts",
+        "import './a'; export const f = 'test';\n",
+    );
+
+    let out_excl = dir_excl.join("out.json");
+    let out_c = run_dpdm(
+        &[
+            "--tsconfig",
+            "tsconfig.json",
+            "--no-progress",
+            "--exit-code",
+            "circular:1",
+            "-o",
+            out_excl.to_str().unwrap(),
+            "src/app/a.ts",
+            "src/tests/a.ts",
+        ],
+        &dir_excl,
+    );
+    assert_eq!(out_c.status.code(), Some(1));
+    let json_c: Value = serde_json::from_str(&fs::read_to_string(&out_excl).unwrap()).unwrap();
+    assert_eq!(
+        json_c["tree"]["src/app/a.ts"][0]["id"].as_str(),
+        Some("gen-app/app/fixture.ts")
+    );
+    assert_eq!(
+        json_c["tree"]["src/tests/a.ts"][0]["id"].as_str(),
+        Some("gen-test/tests/fixture.ts")
+    );
+    assert_eq!(
+        json_c["circulars"],
+        serde_json::json!([["gen-test/tests/fixture.ts", "src/tests/a.ts"]])
+    );
+    let _ = fs::remove_dir_all(&dir_excl);
 }
 
 #[cfg(unix)]

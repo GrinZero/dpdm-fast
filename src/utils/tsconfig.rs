@@ -260,66 +260,103 @@ fn pattern_has_wildcard(pat_segs: &[String]) -> bool {
         .any(|s| s.as_bytes().contains(&b'*') || s.as_bytes().contains(&b'?'))
 }
 
-fn tsconfig_pattern_matches_file(pattern: &Path, file_segs: &[String]) -> bool {
-    let pat_segs = split_normalized_path_segs(pattern);
-    if pat_segs.is_empty() {
-        return false;
-    }
-    if pattern_has_wildcard(&pat_segs) {
-        glob_match_segments(&pat_segs, file_segs)
-    } else {
-        file_segs.len() >= pat_segs.len()
-            && pat_segs
-                .iter()
-                .zip(file_segs.iter())
-                .all(|(p, f)| path_seg_eq(p, f))
-    }
+/// Matches TypeScript's `isImplicitGlob(lastPathComponent)`: a trailing path component
+/// without `.`, `*`, or `?` is treated as a directory with an implicit `/**/*` suffix.
+#[inline]
+fn is_implicit_glob_segment(seg: &str) -> bool {
+    !seg.as_bytes()
+        .iter()
+        .any(|&b| b == b'.' || b == b'*' || b == b'?')
 }
 
-fn tsconfig_pattern_may_match_dir(pattern: &Path, dir_segs: &[String], is_exclude: bool) -> bool {
+#[inline]
+fn segs_has_prefix(path_segs: &[String], prefix_segs: &[String]) -> bool {
+    path_segs.len() >= prefix_segs.len()
+        && prefix_segs
+            .iter()
+            .zip(path_segs.iter())
+            .all(|(p, f)| path_seg_eq(p, f))
+}
+
+fn glob_matches_any_prefix(pat_segs: &[String], path_segs: &[String]) -> bool {
+    (1..=path_segs.len()).any(|end| glob_match_segments(pat_segs, &path_segs[..end]))
+}
+
+/// Match a tsconfig `include` pattern against a file path, aligned with TypeScript's
+/// `getPatternFromSpec(..., "files")` (implicit `**/*` for extensionless non-wildcard
+/// trailing segments; literal patterns also match descendant files).
+fn tsconfig_include_matches_file(pattern: &Path, file_segs: &[String]) -> bool {
     let pat_segs = split_normalized_path_segs(pattern);
     if pat_segs.is_empty() {
         return false;
     }
     if !pattern_has_wildcard(&pat_segs) {
-        if dir_segs.len() >= pat_segs.len()
-            && pat_segs
-                .iter()
-                .zip(dir_segs.iter())
-                .all(|(p, d)| path_seg_eq(p, d))
-        {
-            return true;
-        }
-        // For `include`, a literal file pattern `<dir>/a.ts` can match files in `<dir>`.
-        // For `exclude`, excluding a single file inside `<dir>` does not exclude the whole directory.
-        if !is_exclude
-            && pat_segs.len() == dir_segs.len() + 1
-            && pat_segs[..dir_segs.len()]
-                .iter()
-                .zip(dir_segs.iter())
-                .all(|(p, d)| path_seg_eq(p, d))
-        {
-            return true;
-        }
+        return segs_has_prefix(file_segs, &pat_segs);
+    }
+    if pat_segs
+        .last()
+        .is_some_and(|last| is_implicit_glob_segment(last))
+    {
+        return glob_matches_any_prefix(&pat_segs, file_segs);
+    }
+    glob_match_segments(&pat_segs, file_segs)
+}
+
+/// Match a tsconfig `exclude` pattern against a file path, aligned with TypeScript's
+/// `getPatternFromSpec(..., "exclude")` (`(?:$|/)` terminator so any pattern matching
+/// either the file itself or an ancestor directory excludes the file).
+fn tsconfig_exclude_matches_file(pattern: &Path, file_segs: &[String]) -> bool {
+    let pat_segs = split_normalized_path_segs(pattern);
+    if pat_segs.is_empty() {
         return false;
     }
-    if is_exclude {
-        // Only treat a wildcard exclude as excluding the entire directory when it matches every
-        // file inside the directory (e.g. `**/dist/**` or `dir/*` or `dir/**/*`).
-        let last = pat_segs.last().map(String::as_str).unwrap_or("");
-        if last == "**" {
-            return glob_match_segments(&pat_segs, dir_segs);
-        }
-        if last == "*" {
-            return glob_match_segments(&pat_segs[..pat_segs.len() - 1], dir_segs);
-        }
+    if !pattern_has_wildcard(&pat_segs) {
+        return segs_has_prefix(file_segs, &pat_segs);
+    }
+    glob_matches_any_prefix(&pat_segs, file_segs)
+}
+
+fn tsconfig_include_may_match_dir(pattern: &Path, dir_segs: &[String]) -> bool {
+    let pat_segs = split_normalized_path_segs(pattern);
+    if pat_segs.is_empty() {
         return false;
     }
-    if pat_segs.last().map(String::as_str) == Some("**") {
-        glob_match_segments(&pat_segs, dir_segs)
-    } else {
-        glob_match_segments(&pat_segs[..pat_segs.len() - 1], dir_segs)
+    if !pattern_has_wildcard(&pat_segs) {
+        if segs_has_prefix(dir_segs, &pat_segs) {
+            return true;
+        }
+        // A literal file pattern `<dir>/a.ts` can match files directly inside `<dir>`.
+        return pat_segs.len() == dir_segs.len() + 1 && segs_has_prefix(&pat_segs, dir_segs);
     }
+    let last = pat_segs.last().map(String::as_str).unwrap_or("");
+    if is_implicit_glob_segment(last) {
+        return glob_matches_any_prefix(&pat_segs, dir_segs);
+    }
+    if last == "**" {
+        return glob_match_segments(&pat_segs, dir_segs);
+    }
+    glob_match_segments(&pat_segs[..pat_segs.len() - 1], dir_segs)
+}
+
+fn tsconfig_exclude_matches_dir(pattern: &Path, dir_segs: &[String]) -> bool {
+    let pat_segs = split_normalized_path_segs(pattern);
+    if pat_segs.is_empty() {
+        return false;
+    }
+    if !pattern_has_wildcard(&pat_segs) {
+        return segs_has_prefix(dir_segs, &pat_segs);
+    }
+    // If the exclude pattern matches the directory itself or any ancestor directory,
+    // every file inside the directory is excluded (e.g. `**/tests`, `src/*/tests`, `**/dist/**`).
+    if glob_matches_any_prefix(&pat_segs, dir_segs) {
+        return true;
+    }
+    // A trailing `*` (e.g. `src/tests/*` or `**/tests/**/*`) excludes every file in a
+    // directory matched by its parent pattern (or any ancestor of that directory).
+    if pat_segs.last().map(String::as_str) == Some("*") && pat_segs.len() > 1 {
+        return glob_matches_any_prefix(&pat_segs[..pat_segs.len() - 1], dir_segs);
+    }
+    false
 }
 
 impl RootDirGroup {
@@ -346,12 +383,13 @@ impl RootDirGroup {
         let included = match self.include {
             Some(ref inc) => inc
                 .iter()
-                .any(|pat| tsconfig_pattern_matches_file(pat, &file_segs)),
+                .any(|pat| tsconfig_include_matches_file(pat, &file_segs)),
             None => {
                 if self.files.is_some() {
                     false
                 } else {
-                    tsconfig_pattern_matches_file(&self.project_dir, &file_segs)
+                    let dir_segs = split_normalized_path_segs(&self.project_dir);
+                    !dir_segs.is_empty() && segs_has_prefix(&file_segs, &dir_segs)
                 }
             }
         };
@@ -361,7 +399,7 @@ impl RootDirGroup {
         if let Some(ref excl) = self.exclude {
             if excl
                 .iter()
-                .any(|pat| tsconfig_pattern_matches_file(pat, &file_segs))
+                .any(|pat| tsconfig_exclude_matches_file(pat, &file_segs))
             {
                 return false;
             }
@@ -389,12 +427,13 @@ impl RootDirGroup {
         let included = match self.include {
             Some(ref inc) => inc
                 .iter()
-                .any(|pat| tsconfig_pattern_may_match_dir(pat, &dir_segs, false)),
+                .any(|pat| tsconfig_include_may_match_dir(pat, &dir_segs)),
             None => {
                 if self.files.is_some() {
                     false
                 } else {
-                    tsconfig_pattern_may_match_dir(&self.project_dir, &dir_segs, false)
+                    let proj_segs = split_normalized_path_segs(&self.project_dir);
+                    !proj_segs.is_empty() && segs_has_prefix(&dir_segs, &proj_segs)
                 }
             }
         };
@@ -404,7 +443,7 @@ impl RootDirGroup {
         if let Some(ref excl) = self.exclude {
             if excl
                 .iter()
-                .any(|pat| tsconfig_pattern_may_match_dir(pat, &dir_segs, true))
+                .any(|pat| tsconfig_exclude_matches_dir(pat, &dir_segs))
             {
                 return false;
             }
@@ -720,7 +759,7 @@ impl TsConfigProject {
                     }
                     s
                 } else {
-                    let alt = root_dir.join(suffix);
+                    let alt = join_paths(&[root_dir.as_path(), suffix]);
                     let mut s = alt.to_string_lossy().into_owned();
                     if request_trailing_sep
                         && !s.ends_with('/')
@@ -3540,54 +3579,158 @@ mod tests {
             .expect("merged project");
         assert!(proj.has_file_scoped_root_dirs());
 
-        let test_file = canonical_dir.join("src/tests/a.ts");
-        let test_candidate = canonical_dir.join("src/tests/fixture");
+        let test_file = canonical_dir.join("src").join("tests").join("a.ts");
+        let test_candidate = canonical_dir.join("src").join("tests").join("fixture");
         let test_alts = proj.root_dir_candidates_for_importer(
             Some(&test_file),
-            Some(&canonical_dir.join("src/tests")),
+            Some(&canonical_dir.join("src").join("tests")),
             &test_candidate,
             false,
         );
         assert_eq!(
             test_alts,
             vec![canonical_dir
-                .join("gen-test/tests/fixture")
+                .join("gen-test")
+                .join("tests")
+                .join("fixture")
                 .to_string_lossy()
                 .into_owned()]
         );
 
-        let app_file = canonical_dir.join("src/app/a.ts");
-        let app_candidate = canonical_dir.join("src/app/fixture");
+        let app_file = canonical_dir.join("src").join("app").join("a.ts");
+        let app_candidate = canonical_dir.join("src").join("app").join("fixture");
         let app_alts = proj.root_dir_candidates_for_importer(
             Some(&app_file),
-            Some(&canonical_dir.join("src/app")),
+            Some(&canonical_dir.join("src").join("app")),
             &app_candidate,
             false,
         );
         assert_eq!(
             app_alts,
             vec![canonical_dir
-                .join("gen-app/app/fixture")
+                .join("gen-app")
+                .join("app")
+                .join("fixture")
                 .to_string_lossy()
                 .into_owned()]
         );
 
         // Generated file outside `include: ["src/tests"]` still falls back to matching `gen-test`
-        let gen_file = canonical_dir.join("gen-test/tests/fixture.ts");
-        let gen_candidate = canonical_dir.join("gen-test/tests/a");
+        let gen_file = canonical_dir.join("gen-test").join("tests").join("fixture.ts");
+        let gen_candidate = canonical_dir.join("gen-test").join("tests").join("a");
         let gen_alts = proj.root_dir_candidates_for_importer(
             Some(&gen_file),
-            Some(&canonical_dir.join("gen-test/tests")),
+            Some(&canonical_dir.join("gen-test").join("tests")),
             &gen_candidate,
             false,
         );
         assert_eq!(
             gen_alts,
             vec![canonical_dir
-                .join("src/tests/a")
+                .join("src")
+                .join("tests")
+                .join("a")
                 .to_string_lossy()
                 .into_owned()]
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wildcard_directory_include_and_exclude_match_tsc_semantics() {
+        let dir = make_temp_dir("wildcard_dir_scope");
+        let c = crate::utils::path::canonicalize_clean(&dir).unwrap();
+
+        // 1. `exclude: ["**/tests"]` excludes descendants (`src/tests/a.ts`, `src/pkg/tests/deep/b.ts`)
+        //    but does not exclude `src/tests.ts` or `src/app/a.ts`.
+        let app_group = RootDirGroup {
+            dirs: vec![c.join("src"), c.join("gen-app")],
+            project_dir: c.clone(),
+            files: None,
+            include: Some(vec![c.join("src")]),
+            exclude: Some(vec![c.join("**").join("tests")]),
+        };
+        assert!(app_group.owns_file(&c.join("src").join("app").join("a.ts")));
+        assert!(app_group.owns_file(&c.join("src").join("tests.ts")));
+        assert!(!app_group.owns_file(&c.join("src").join("tests").join("a.ts")));
+        assert!(!app_group.owns_file(&c.join("src").join("tests").join("deep").join("b.ts")));
+        assert!(!app_group.owns_file(&c.join("src").join("pkg").join("tests").join("deep").join("c.ts")));
+        assert!(!app_group.may_own_dir(&c.join("src").join("tests")));
+        assert!(!app_group.may_own_dir(&c.join("src").join("tests").join("deep")));
+        assert!(app_group.may_own_dir(&c.join("src").join("app")));
+
+        // 2. `exclude: ["src/*/tests"]` only excludes one-level-nested `tests` dirs, not `src/tests/`
+        let mid_excl = RootDirGroup {
+            dirs: vec![c.join("src")],
+            project_dir: c.clone(),
+            files: None,
+            include: Some(vec![c.join("src")]),
+            exclude: Some(vec![c.join("src").join("*").join("tests")]),
+        };
+        assert!(mid_excl.owns_file(&c.join("src").join("tests").join("a.ts")));
+        assert!(!mid_excl.owns_file(&c.join("src").join("pkg").join("tests").join("a.ts")));
+        assert!(!mid_excl.owns_file(&c.join("src").join("pkg").join("tests").join("deep").join("a.ts")));
+
+        // 3. `exclude: ["src/tests/*"]` excludes both direct files and subdirs under `src/tests/`,
+        //    whereas `exclude: ["**/tests/*.ts"]` only excludes direct `.ts` files, not `deep/b.ts`.
+        let star_excl = RootDirGroup {
+            dirs: vec![c.join("src")],
+            project_dir: c.clone(),
+            files: None,
+            include: Some(vec![c.join("src")]),
+            exclude: Some(vec![c.join("src").join("tests").join("*")]),
+        };
+        assert!(!star_excl.owns_file(&c.join("src").join("tests").join("a.ts")));
+        assert!(!star_excl.owns_file(&c.join("src").join("tests").join("deep").join("b.ts")));
+        assert!(!star_excl.may_own_dir(&c.join("src").join("tests")));
+
+        let ext_excl = RootDirGroup {
+            dirs: vec![c.join("src")],
+            project_dir: c.clone(),
+            files: None,
+            include: Some(vec![c.join("src")]),
+            exclude: Some(vec![c.join("**").join("tests").join("*.ts")]),
+        };
+        assert!(!ext_excl.owns_file(&c.join("src").join("tests").join("a.ts")));
+        assert!(ext_excl.owns_file(&c.join("src").join("tests").join("deep").join("b.ts")));
+
+        // 4. `include: ["**/tests"]` implicitly includes descendants (matching tsc `isImplicitGlob`),
+        //    while `include: ["src/*"]` only matches direct children of `src/`.
+        let inc_tests = RootDirGroup {
+            dirs: vec![c.join("src")],
+            project_dir: c.clone(),
+            files: None,
+            include: Some(vec![c.join("**").join("tests")]),
+            exclude: None,
+        };
+        assert!(inc_tests.owns_file(&c.join("src").join("tests").join("a.ts")));
+        assert!(inc_tests.owns_file(&c.join("src").join("pkg").join("tests").join("deep").join("b.ts")));
+        assert!(!inc_tests.owns_file(&c.join("src").join("tests.ts")));
+        assert!(!inc_tests.owns_file(&c.join("src").join("app").join("a.ts")));
+        assert!(inc_tests.may_own_dir(&c.join("src").join("tests").join("deep")));
+        assert!(!inc_tests.may_own_dir(&c.join("src").join("app")));
+
+        let inc_star = RootDirGroup {
+            dirs: vec![c.join("src")],
+            project_dir: c.clone(),
+            files: None,
+            include: Some(vec![c.join("src").join("*")]),
+            exclude: None,
+        };
+        assert!(inc_star.owns_file(&c.join("src").join("a.ts")));
+        assert!(!inc_star.owns_file(&c.join("src").join("sub").join("b.ts")));
+
+        // 5. Explicit `files` overrides `exclude` (matching TypeScript)
+        let explicit_files = RootDirGroup {
+            dirs: vec![c.join("src")],
+            project_dir: c.clone(),
+            files: Some(vec![c.join("src").join("tests").join("keep.ts")]),
+            include: Some(vec![c.join("src")]),
+            exclude: Some(vec![c.join("**").join("tests")]),
+        };
+        assert!(explicit_files.owns_file(&c.join("src").join("tests").join("keep.ts")));
+        assert!(!explicit_files.owns_file(&c.join("src").join("tests").join("drop.ts")));
 
         let _ = fs::remove_dir_all(&dir);
     }
