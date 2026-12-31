@@ -501,6 +501,60 @@ fn issue_31_typeof_import_type_query_vs_dynamic_import_cli_parity() {
 }
 
 #[test]
+fn issue_31_dpdm_ignore_on_exported_dynamic_import_with_and_without_transform() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "dpdm_fast_issue_31_ignore_export_dyn_{}_{}",
+        std::process::id(),
+        id
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    fs::write(
+        dir.join("main.ts"),
+        "export const key = 1;\n// @dpdm-ignore\nexport const load = import('./feature');\n// @dpdm-ignore\nexport const loadArrow = () => import('./feature');\n// @dpdm-ignore\nexport default import('./feature');\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("feature.ts"),
+        "import { key } from './main';\nexport const feature = { key };\n",
+    )
+    .unwrap();
+
+    for transform in [false, true] {
+        let out_path = dir.join(format!("out_{transform}.json"));
+        let mut args = vec![
+            "--no-tree",
+            "--warning=false",
+            "--no-progress",
+            "--exit-code",
+            "circular:1",
+            "-o",
+            out_path.to_str().unwrap(),
+            "./main.ts",
+            "./feature.ts",
+        ];
+        if transform {
+            args.push("-T");
+        }
+        let output = run_dpdm(&args, &dir);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "@dpdm-ignore on exported dynamic import should exit 0 (transform={transform})\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let json: Value = serde_json::from_slice(&fs::read(&out_path).unwrap()).unwrap();
+        assert_eq!(json["tree"]["main.ts"], serde_json::json!([]), "{json}");
+        assert_eq!(json["circulars"], serde_json::json!([]), "{json}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn transform_keeps_class_extends_factory_arg_edge_and_exits_1_on_cycle() {
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!(

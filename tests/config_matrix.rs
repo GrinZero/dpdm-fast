@@ -295,6 +295,27 @@ export const ok = [r];
 "#,
         ),
         (
+            "dpdm_ignore_exported_dynamic_imports_and_require",
+            "ignore_export_dyn.ts",
+            r#"
+// @dpdm-ignore
+export const load = import('./ignored-direct');
+// @dpdm-ignore
+export const loadTyped: Promise<unknown> = import('./ignored-typed');
+// @dpdm-ignore
+export const loadArrow = () => import('./ignored-arrow');
+// @dpdm-ignore
+export const cjs = require('./ignored-cjs');
+// @dpdm-ignore
+export default import('./ignored-default');
+export const inlineIgnored = /* @dpdm-ignore */ import('./ignored-inline');
+export const kept = import('./kept-dyn');
+export const keptBlock = () => {
+  return import('./kept-block');
+};
+"#,
+        ),
+        (
             "declare_enum_namespace_fallback",
             "ambient.ts",
             r#"

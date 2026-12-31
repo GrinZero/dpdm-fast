@@ -619,6 +619,30 @@ describe('parser', () => {
         expect(parseCircular(tree)).toEqual([['mixed.ts', 'runtime.ts']]);
         expect(parseCircular(tree, true)).toEqual([]);
       }
+
+      // 3. @dpdm-ignore before exported dynamic import (SWC fallback path)
+      fs.writeFileSync(
+        path.join(tmpDir, 'ignored-main.ts'),
+        [
+          'export const key = 1;',
+          '// @dpdm-ignore',
+          "export const load = import('./ignored-feature');",
+          '',
+        ].join('\n'),
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'ignored-feature.ts'),
+        "import { key } from './ignored-main';\nexport const feature = { key };\n",
+      );
+
+      for (const transform of [false, true]) {
+        const tree = await parseDependencyTree(
+          ['ignored-main.ts', 'ignored-feature.ts'],
+          { cwd: tmpDir, transform },
+        );
+        expect(tree['ignored-main.ts']).toEqual([]);
+        expect(parseCircular(tree)).toEqual([]);
+      }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

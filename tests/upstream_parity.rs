@@ -779,3 +779,120 @@ fn upstream_overlapping_cycles_entry_order_and_determinism() {
         assert_eq!(json_glob["circulars"], expected_glob_circulars);
     }
 }
+
+#[test]
+fn upstream_group_by_package_collapses_wraparound_mid_package_cycle() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "dpdm_fast_pkg_wraparound_{}_{}",
+        std::process::id(),
+        id
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("packages/pkg-a")).unwrap();
+    fs::create_dir_all(dir.join("packages/pkg-b")).unwrap();
+    fs::create_dir_all(dir.join("packages/pkg-c")).unwrap();
+
+    fs::write(
+        dir.join("packages/pkg-a/package.json"),
+        r#"{"name":"@repo/pkg-a"}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("packages/pkg-b/package.json"),
+        r#"{"name":"@repo/pkg-b"}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("packages/pkg-c/package.json"),
+        r#"{"name":"@repo/pkg-c"}"#,
+    )
+    .unwrap();
+
+    // Cross-package cycle spanning two files in pkg-a: a1 -> a2 -> b -> a1
+    fs::write(dir.join("packages/pkg-a/a1.ts"), "import './a2';\n").unwrap();
+    fs::write(dir.join("packages/pkg-a/a2.ts"), "import '../pkg-b/b';\n").unwrap();
+    fs::write(dir.join("packages/pkg-b/b.ts"), "import '../pkg-a/a1';\n").unwrap();
+
+    // Intra-package cycle inside pkg-c: c1 -> c2 -> c1
+    fs::write(dir.join("packages/pkg-c/c1.ts"), "import './c2';\n").unwrap();
+    fs::write(dir.join("packages/pkg-c/c2.ts"), "import './c1';\n").unwrap();
+
+    let dir_str = dir.to_string_lossy().to_string();
+
+    // Starting mid-package at a2.ts must collapse [pkg-a, pkg-b, pkg-a] to [pkg-a, pkg-b]
+    // and deduplicate with the package-tree cycle so only one cycle is reported.
+    let (_, json_a2) = run_dpdm_json(
+        &[
+            "--cwd",
+            &dir_str,
+            "--group-by-package",
+            "--no-tree",
+            "--no-warning",
+            "--no-progress",
+            "packages/pkg-a/a2.ts",
+        ],
+        &repo_root(),
+        "pkg_wraparound_a2",
+    );
+    assert_eq!(
+        json_a2["circulars"],
+        serde_json::json!([["@repo/pkg-a", "@repo/pkg-b"]])
+    );
+
+    // Starting at a1.ts produces the identical single collapsed cycle.
+    let (_, json_a1) = run_dpdm_json(
+        &[
+            "--cwd",
+            &dir_str,
+            "--group-by-package",
+            "--no-tree",
+            "--no-warning",
+            "--no-progress",
+            "packages/pkg-a/a1.ts",
+        ],
+        &repo_root(),
+        "pkg_wraparound_a1",
+    );
+    assert_eq!(
+        json_a1["circulars"],
+        serde_json::json!([["@repo/pkg-a", "@repo/pkg-b"]])
+    );
+
+    // Starting at b.ts produces the single rotation ["@repo/pkg-b", "@repo/pkg-a"] (no duplicates).
+    let (_, json_b) = run_dpdm_json(
+        &[
+            "--cwd",
+            &dir_str,
+            "--group-by-package",
+            "--no-tree",
+            "--no-warning",
+            "--no-progress",
+            "packages/pkg-b/b.ts",
+        ],
+        &repo_root(),
+        "pkg_wraparound_b",
+    );
+    assert_eq!(
+        json_b["circulars"],
+        serde_json::json!([["@repo/pkg-b", "@repo/pkg-a"]])
+    );
+
+    // Intra-package-only cycle collapses to ["@repo/pkg-c"].
+    let (_, json_c) = run_dpdm_json(
+        &[
+            "--cwd",
+            &dir_str,
+            "--group-by-package",
+            "--no-tree",
+            "--no-warning",
+            "--no-progress",
+            "packages/pkg-c/c1.ts",
+        ],
+        &repo_root(),
+        "pkg_wraparound_intra",
+    );
+    assert_eq!(json_c["circulars"], serde_json::json!([["@repo/pkg-c"]]));
+
+    let _ = fs::remove_dir_all(&dir);
+}

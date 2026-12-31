@@ -239,6 +239,21 @@ describe('util', () => {
       ),
     ).toEqual([['@repo/cycle-a', '@repo/cycle-b']]);
 
+    // Wrap-around duplicate package when file cycle starts mid-package (a2 -> b -> a1)
+    expect(
+      groupCircularsByPackage(
+        [
+          [
+            'packages/cycle-a/src/other.ts',
+            'packages/cycle-b/src/index.ts',
+            'packages/cycle-a/src/index.ts',
+          ],
+          ['packages/cycle-a/src/index.ts', 'packages/cycle-a/src/other.ts'],
+        ],
+        monorepo,
+      ),
+    ).toEqual([['@repo/cycle-a', '@repo/cycle-b'], ['@repo/cycle-a']]);
+
     expect(
       groupEntriesByPackage(
         ['packages/app/src/index.ts', 'packages/app/src/other.ts'],

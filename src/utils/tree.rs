@@ -752,6 +752,9 @@ pub fn group_circulars_by_package_cached(
                     packages.push(pkg);
                 }
             }
+            if packages.len() > 1 && packages.first() == packages.last() {
+                packages.pop();
+            }
             packages
         })
         .collect();
@@ -958,5 +961,68 @@ mod tests {
                 vec!["b.ts".to_string(), "c.ts".to_string()],
             ]
         );
+    }
+
+    #[test]
+    fn group_circulars_by_package_collapses_wraparound_and_preserves_intra_package() {
+        let dir = std::env::temp_dir().join(format!(
+            "dpdm_tree_pkg_wraparound_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("packages/pkg-a")).unwrap();
+        std::fs::create_dir_all(dir.join("packages/pkg-b")).unwrap();
+        std::fs::write(
+            dir.join("packages/pkg-a/package.json"),
+            r#"{"name":"@repo/pkg-a"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("packages/pkg-b/package.json"),
+            r#"{"name":"@repo/pkg-b"}"#,
+        )
+        .unwrap();
+
+        let ctx = dir.to_string_lossy().to_string();
+        // Cycle rooted mid-package: a2 -> b -> a1 maps to [pkg-a, pkg-b, pkg-a] -> collapses to [pkg-a, pkg-b]
+        let mid_pkg_cycle = vec![vec![
+            "packages/pkg-a/a2.ts".to_string(),
+            "packages/pkg-b/b.ts".to_string(),
+            "packages/pkg-a/a1.ts".to_string(),
+        ]];
+        assert_eq!(
+            group_circulars_by_package(&mid_pkg_cycle, &ctx),
+            vec![vec!["@repo/pkg-a".to_string(), "@repo/pkg-b".to_string()]]
+        );
+
+        // Combining both starting points deduplicates to a single package cycle
+        let both_rotations = vec![
+            vec![
+                "packages/pkg-a/a1.ts".to_string(),
+                "packages/pkg-a/a2.ts".to_string(),
+                "packages/pkg-b/b.ts".to_string(),
+            ],
+            vec![
+                "packages/pkg-a/a2.ts".to_string(),
+                "packages/pkg-b/b.ts".to_string(),
+                "packages/pkg-a/a1.ts".to_string(),
+            ],
+        ];
+        assert_eq!(
+            group_circulars_by_package(&both_rotations, &ctx),
+            vec![vec!["@repo/pkg-a".to_string(), "@repo/pkg-b".to_string()]]
+        );
+
+        // Intra-package-only cycle still collapses to single-element [pkg-a]
+        let intra = vec![vec![
+            "packages/pkg-a/a1.ts".to_string(),
+            "packages/pkg-a/a2.ts".to_string(),
+        ]];
+        assert_eq!(
+            group_circulars_by_package(&intra, &ctx),
+            vec![vec!["@repo/pkg-a".to_string()]]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
