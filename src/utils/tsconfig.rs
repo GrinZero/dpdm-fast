@@ -226,32 +226,72 @@ fn glob_match_segment(pat: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-fn glob_match_segments(pat_segs: &[String], path_segs: &[String]) -> bool {
-    let (mut pi, mut si) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_si: usize = 0;
+/// Common package directories implicitly excluded by TypeScript's `include` wildcards
+/// (`commonPackageFolders` in TypeScript's `getSubPatternFromSpec`).
+#[inline]
+fn is_common_package_folder(seg: &str) -> bool {
+    path_seg_eq(seg, "node_modules")
+        || path_seg_eq(seg, "bower_components")
+        || path_seg_eq(seg, "jspm_packages")
+}
 
-    while si < path_segs.len() {
-        if pi < pat_segs.len() && pat_segs[pi] == "**" {
-            star_pi = Some(pi);
-            star_si = si;
-            pi += 1;
-        } else if pi < pat_segs.len() && glob_match_segment(&pat_segs[pi], &path_segs[si]) {
-            pi += 1;
-            si += 1;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_si += 1;
-            si = star_si;
-        } else {
+/// Whether TypeScript's `**` wildcard in `include` (`filesMatcher.doubleAsteriskRegexFragment`)
+/// may traverse a path segment: skips dot-prefixed segments and common package folders.
+#[inline]
+fn include_double_star_allows(seg: &str) -> bool {
+    !seg.starts_with('.') && !is_common_package_folder(seg)
+}
+
+#[inline]
+fn segment_matches(pat: &str, text: &str, is_include: bool) -> bool {
+    let has_wild = pat.as_bytes().iter().any(|&b| b == b'*' || b == b'?');
+    if !has_wild {
+        return path_seg_eq(pat, text);
+    }
+    if is_include {
+        if is_common_package_folder(text) {
+            return false;
+        }
+        if (pat.starts_with('*') || pat.starts_with('?')) && text.starts_with('.') {
             return false;
         }
     }
+    glob_match_segment(pat, text)
+}
 
-    while pi < pat_segs.len() && pat_segs[pi] == "**" {
-        pi += 1;
+/// Exact DP segment matcher supporting TypeScript's `include` (`filesMatcher`) and
+/// `exclude` (`excludeMatcher`) wildcard semantics.
+fn glob_match_segments(pat_segs: &[String], path_segs: &[String], is_include: bool) -> bool {
+    let n = path_segs.len();
+    let mut dp = vec![false; n + 1];
+    dp[0] = true;
+
+    for pat in pat_segs {
+        let mut next = vec![false; n + 1];
+        if pat == "**" {
+            let mut active = false;
+            for i in 0..=n {
+                if dp[i] {
+                    active = true;
+                }
+                if active {
+                    next[i] = true;
+                }
+                if active && i < n && is_include && !include_double_star_allows(&path_segs[i]) {
+                    active = false;
+                }
+            }
+        } else {
+            for i in 0..n {
+                if dp[i] && segment_matches(pat, &path_segs[i], is_include) {
+                    next[i + 1] = true;
+                }
+            }
+        }
+        dp = next;
     }
-    pi == pat_segs.len()
+
+    dp[n]
 }
 
 fn pattern_has_wildcard(pat_segs: &[String]) -> bool {
@@ -278,33 +318,45 @@ fn segs_has_prefix(path_segs: &[String], prefix_segs: &[String]) -> bool {
             .all(|(p, f)| path_seg_eq(p, f))
 }
 
-fn glob_matches_any_prefix(pat_segs: &[String], path_segs: &[String]) -> bool {
-    (1..=path_segs.len()).any(|end| glob_match_segments(pat_segs, &path_segs[..end]))
+fn glob_matches_any_prefix(pat_segs: &[String], path_segs: &[String], is_include: bool) -> bool {
+    (1..=path_segs.len()).any(|end| glob_match_segments(pat_segs, &path_segs[..end], is_include))
 }
 
-/// Match a tsconfig `include` pattern against a file path, aligned with TypeScript's
-/// `getPatternFromSpec(..., "files")` (implicit `**/*` for extensionless non-wildcard
-/// trailing segments; literal patterns also match descendant files).
-fn tsconfig_include_matches_file(pattern: &Path, file_segs: &[String]) -> bool {
-    let pat_segs = split_normalized_path_segs(pattern);
+/// Expand a tsconfig `include` pattern into normalized segments following TypeScript's
+/// `getSubPatternFromSpec(..., "files")` rules.
+fn expand_include_pattern_segs(pattern: &Path) -> Option<Vec<String>> {
+    let mut pat_segs = split_normalized_path_segs(pattern);
     if pat_segs.is_empty() {
-        return false;
+        return None;
     }
-    if !pattern_has_wildcard(&pat_segs) {
-        return segs_has_prefix(file_segs, &pat_segs);
+    if pat_segs.last().map(String::as_str) == Some("**") {
+        // TypeScript ignores `include` patterns ending with `**`.
+        return None;
     }
     if pat_segs
         .last()
         .is_some_and(|last| is_implicit_glob_segment(last))
     {
-        return glob_matches_any_prefix(&pat_segs, file_segs);
+        pat_segs.push("**".to_string());
+        pat_segs.push("*".to_string());
     }
-    glob_match_segments(&pat_segs, file_segs)
+    Some(pat_segs)
+}
+
+/// Match a tsconfig `include` pattern against a file path, aligned with TypeScript's
+/// `getPatternFromSpec(..., "files")`: implicit `**/*` for extensionless non-wildcard
+/// trailing segments, while wildcards skip dot-prefixed entries and common package folders
+/// unless explicitly named in the pattern.
+fn tsconfig_include_matches_file(pattern: &Path, file_segs: &[String]) -> bool {
+    let Some(pat_segs) = expand_include_pattern_segs(pattern) else {
+        return false;
+    };
+    glob_match_segments(&pat_segs, file_segs, true)
 }
 
 /// Match a tsconfig `exclude` pattern against a file path, aligned with TypeScript's
-/// `getPatternFromSpec(..., "exclude")` (`(?:$|/)` terminator so any pattern matching
-/// either the file itself or an ancestor directory excludes the file).
+/// `getPatternFromSpec(..., "exclude")` (`(?:$|/)` terminator and `excludeMatcher`,
+/// which matches dot-prefixed entries and ancestor directories).
 fn tsconfig_exclude_matches_file(pattern: &Path, file_segs: &[String]) -> bool {
     let pat_segs = split_normalized_path_segs(pattern);
     if pat_segs.is_empty() {
@@ -313,29 +365,20 @@ fn tsconfig_exclude_matches_file(pattern: &Path, file_segs: &[String]) -> bool {
     if !pattern_has_wildcard(&pat_segs) {
         return segs_has_prefix(file_segs, &pat_segs);
     }
-    glob_matches_any_prefix(&pat_segs, file_segs)
+    glob_matches_any_prefix(&pat_segs, file_segs, false)
 }
 
 fn tsconfig_include_may_match_dir(pattern: &Path, dir_segs: &[String]) -> bool {
-    let pat_segs = split_normalized_path_segs(pattern);
-    if pat_segs.is_empty() {
+    let Some(pat_segs) = expand_include_pattern_segs(pattern) else {
+        return false;
+    };
+    if pat_segs.len() < 2 {
         return false;
     }
-    if !pattern_has_wildcard(&pat_segs) {
-        if segs_has_prefix(dir_segs, &pat_segs) {
-            return true;
-        }
-        // A literal file pattern `<dir>/a.ts` can match files directly inside `<dir>`.
-        return pat_segs.len() == dir_segs.len() + 1 && segs_has_prefix(&pat_segs, dir_segs);
-    }
-    let last = pat_segs.last().map(String::as_str).unwrap_or("");
-    if is_implicit_glob_segment(last) {
-        return glob_matches_any_prefix(&pat_segs, dir_segs);
-    }
-    if last == "**" {
-        return glob_match_segments(&pat_segs, dir_segs);
-    }
-    glob_match_segments(&pat_segs[..pat_segs.len() - 1], dir_segs)
+    // A file directly inside `dir` has segments `[dir_segs..., "<filename>"]`.
+    // Because the last segment matches the filename (never `**`), matching `pat_segs[..len - 1]`
+    // against `dir_segs` under TypeScript's `include` rules determines whether `dir` is reachable.
+    glob_match_segments(&pat_segs[..pat_segs.len() - 1], dir_segs, true)
 }
 
 fn tsconfig_exclude_matches_dir(pattern: &Path, dir_segs: &[String]) -> bool {
@@ -348,13 +391,13 @@ fn tsconfig_exclude_matches_dir(pattern: &Path, dir_segs: &[String]) -> bool {
     }
     // If the exclude pattern matches the directory itself or any ancestor directory,
     // every file inside the directory is excluded (e.g. `**/tests`, `src/*/tests`, `**/dist/**`).
-    if glob_matches_any_prefix(&pat_segs, dir_segs) {
+    if glob_matches_any_prefix(&pat_segs, dir_segs, false) {
         return true;
     }
     // A trailing `*` (e.g. `src/tests/*` or `**/tests/**/*`) excludes every file in a
     // directory matched by its parent pattern (or any ancestor of that directory).
     if pat_segs.last().map(String::as_str) == Some("*") && pat_segs.len() > 1 {
-        return glob_matches_any_prefix(&pat_segs[..pat_segs.len() - 1], dir_segs);
+        return glob_matches_any_prefix(&pat_segs[..pat_segs.len() - 1], dir_segs, false);
     }
     false
 }
@@ -363,6 +406,25 @@ impl RootDirGroup {
     #[inline]
     pub fn has_explicit_scope(&self) -> bool {
         self.files.is_some() || self.include.is_some() || self.exclude.is_some()
+    }
+
+    fn default_include_matches_file(&self, file_segs: &[String]) -> bool {
+        let mut pat_segs = split_normalized_path_segs(&self.project_dir);
+        if pat_segs.is_empty() {
+            return false;
+        }
+        pat_segs.push("**".to_string());
+        pat_segs.push("*".to_string());
+        glob_match_segments(&pat_segs, file_segs, true)
+    }
+
+    fn default_include_may_match_dir(&self, dir_segs: &[String]) -> bool {
+        let mut pat_segs = split_normalized_path_segs(&self.project_dir);
+        if pat_segs.is_empty() {
+            return false;
+        }
+        pat_segs.push("**".to_string());
+        glob_match_segments(&pat_segs, dir_segs, true)
     }
 
     pub fn owns_file(&self, file_path: &Path) -> bool {
@@ -388,8 +450,7 @@ impl RootDirGroup {
                 if self.files.is_some() {
                     false
                 } else {
-                    let dir_segs = split_normalized_path_segs(&self.project_dir);
-                    !dir_segs.is_empty() && segs_has_prefix(&file_segs, &dir_segs)
+                    self.default_include_matches_file(&file_segs)
                 }
             }
         };
@@ -432,8 +493,7 @@ impl RootDirGroup {
                 if self.files.is_some() {
                     false
                 } else {
-                    let proj_segs = split_normalized_path_segs(&self.project_dir);
-                    !proj_segs.is_empty() && segs_has_prefix(&dir_segs, &proj_segs)
+                    self.default_include_may_match_dir(&dir_segs)
                 }
             }
         };
@@ -3731,6 +3791,171 @@ mod tests {
         };
         assert!(explicit_files.owns_file(&c.join("src").join("tests").join("keep.ts")));
         assert!(!explicit_files.owns_file(&c.join("src").join("tests").join("drop.ts")));
+
+        // 6. Dot-prefixed hidden directories/files and common package folders match TypeScript's
+        //    `filesMatcher` vs `excludeMatcher` rules:
+        //    - Implicit/explicit `include` wildcards (`**/tests`, `src`, `src/**/*`, `src/*`, default)
+        //      do NOT enter dot-prefixed dirs or match dot-prefixed files or `node_modules`.
+        assert!(!inc_tests.owns_file(&c.join("src").join("tests").join(".fixtures").join("a.ts")));
+        assert!(!inc_tests.owns_file(&c.join("src").join("tests").join(".hidden.ts")));
+        assert!(!inc_tests.owns_file(
+            &c.join("src")
+                .join("tests")
+                .join("node_modules")
+                .join("pkg")
+                .join("d.ts")
+        ));
+        assert!(!inc_tests.may_own_dir(&c.join("src").join("tests").join(".fixtures")));
+        assert!(!inc_tests.may_own_dir(&c.join("src").join("tests").join("node_modules")));
+
+        let inc_src = RootDirGroup {
+            dirs: vec![c.join("src")],
+            project_dir: c.clone(),
+            files: None,
+            include: Some(vec![c.join("src")]),
+            exclude: None,
+        };
+        assert!(inc_src.owns_file(&c.join("src").join("a.ts")));
+        assert!(!inc_src.owns_file(&c.join("src").join(".hidden.ts")));
+        assert!(!inc_src.owns_file(&c.join("src").join(".fixtures").join("a.ts")));
+        assert!(!inc_src.may_own_dir(&c.join("src").join(".fixtures")));
+
+        let default_scope = RootDirGroup {
+            dirs: vec![c.join("src")],
+            project_dir: c.clone(),
+            files: None,
+            include: None,
+            exclude: None,
+        };
+        assert!(default_scope.owns_file(&c.join("src").join("a.ts")));
+        assert!(!default_scope.owns_file(&c.join(".hidden").join("a.ts")));
+        assert!(!default_scope.owns_file(&c.join("src").join("tests").join(".fixtures").join("a.ts")));
+        assert!(!default_scope.may_own_dir(&c.join("src").join("tests").join(".fixtures")));
+
+        //    - Explicit dot-prefixed segments (`src/tests/.fixtures/**/*.ts`, `src/.*`, `src/tests/.*/**/*.ts`)
+        //      ARE matched, while nested dot-dirs matched by `**` (`.deep`) are still skipped.
+        let explicit_hidden = RootDirGroup {
+            dirs: vec![c.join("src")],
+            project_dir: c.clone(),
+            files: None,
+            include: Some(vec![c
+                .join("src")
+                .join("tests")
+                .join(".fixtures")
+                .join("**")
+                .join("*.ts")]),
+            exclude: None,
+        };
+        assert!(explicit_hidden.owns_file(&c.join("src").join("tests").join(".fixtures").join("a.ts")));
+        assert!(explicit_hidden.owns_file(
+            &c.join("src")
+                .join("tests")
+                .join(".fixtures")
+                .join("sub")
+                .join("b.ts")
+        ));
+        assert!(!explicit_hidden.owns_file(
+            &c.join("src")
+                .join("tests")
+                .join(".fixtures")
+                .join(".deep")
+                .join("c.ts")
+        ));
+        assert!(explicit_hidden.may_own_dir(&c.join("src").join("tests").join(".fixtures")));
+        assert!(explicit_hidden.may_own_dir(
+            &c.join("src")
+                .join("tests")
+                .join(".fixtures")
+                .join("sub")
+        ));
+        assert!(!explicit_hidden.may_own_dir(
+            &c.join("src")
+                .join("tests")
+                .join(".fixtures")
+                .join(".deep")
+        ));
+
+        //    - `include: ["src/tests/.fixtures"]` (contains `.`, not `isImplicitGlob`) does NOT expand to `**/*`.
+        let literal_dot_dir = RootDirGroup {
+            dirs: vec![c.join("src")],
+            project_dir: c.clone(),
+            files: None,
+            include: Some(vec![c.join("src").join("tests").join(".fixtures")]),
+            exclude: None,
+        };
+        assert!(!literal_dot_dir.owns_file(&c.join("src").join("tests").join(".fixtures").join("a.ts")));
+        assert!(!literal_dot_dir.may_own_dir(&c.join("src").join("tests").join(".fixtures")));
+
+        //    - Leading `?` or `*` cannot match leading `.`, whereas leading `.` (`.*`) can.
+        let dot_star = RootDirGroup {
+            dirs: vec![c.join("src")],
+            project_dir: c.clone(),
+            files: None,
+            include: Some(vec![c.join("src").join(".*")]),
+            exclude: None,
+        };
+        assert!(dot_star.owns_file(&c.join("src").join(".hidden.ts")));
+        assert!(!inc_star.owns_file(&c.join("src").join(".hidden.ts")));
+
+        let q_dot = RootDirGroup {
+            dirs: vec![c.join("src")],
+            project_dir: c.clone(),
+            files: None,
+            include: Some(vec![c
+                .join("src")
+                .join("tests")
+                .join("?.fixtures")
+                .join("*.ts")]),
+            exclude: None,
+        };
+        assert!(!q_dot.owns_file(&c.join("src").join("tests").join(".fixtures").join("a.ts")));
+
+        //    - `exclude` uses `excludeMatcher` and DOES match dot-prefixed entries (`**/.fixtures`, `src/tests/*`, `**/tests`).
+        let excl_hidden = RootDirGroup {
+            dirs: vec![c.join("src")],
+            project_dir: c.clone(),
+            files: None,
+            include: Some(vec![c
+                .join("src")
+                .join("tests")
+                .join(".fixtures")
+                .join("**")
+                .join("*.ts")]),
+            exclude: Some(vec![c.join("**").join(".fixtures")]),
+        };
+        assert!(!excl_hidden.owns_file(&c.join("src").join("tests").join(".fixtures").join("a.ts")));
+        assert!(!excl_hidden.may_own_dir(&c.join("src").join("tests").join(".fixtures")));
+
+        let excl_star_hidden = RootDirGroup {
+            dirs: vec![c.join("src")],
+            project_dir: c.clone(),
+            files: None,
+            include: Some(vec![c
+                .join("src")
+                .join("tests")
+                .join(".fixtures")
+                .join("**")
+                .join("*.ts")]),
+            exclude: Some(vec![c.join("src").join("tests").join("*")]),
+        };
+        assert!(!excl_star_hidden.owns_file(&c.join("src").join("tests").join(".fixtures").join("a.ts")));
+        assert!(!excl_star_hidden.may_own_dir(&c.join("src").join("tests").join(".fixtures")));
+
+        //    - Explicitly named `node_modules` segment in `include` IS matched (matching tsc).
+        let explicit_nm = RootDirGroup {
+            dirs: vec![c.join("src")],
+            project_dir: c.clone(),
+            files: None,
+            include: Some(vec![c.join("src").join("tests").join("node_modules")]),
+            exclude: None,
+        };
+        assert!(explicit_nm.owns_file(
+            &c.join("src")
+                .join("tests")
+                .join("node_modules")
+                .join("pkg")
+                .join("d.ts")
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }

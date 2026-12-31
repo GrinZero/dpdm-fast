@@ -1913,6 +1913,96 @@ fn shared_source_root_referenced_projects_resolve_rootdirs_by_include_and_files_
         serde_json::json!([["gen-test/tests/fixture.ts", "src/tests/a.ts"]])
     );
     let _ = fs::remove_dir_all(&dir_excl);
+
+    // Case D: Implicit `include: ["**/tests"]` does NOT enter dot-prefixed `.fixtures` dirs
+    // (matching TypeScript's `filesMatcher`), so `src/tests/.fixtures/a.ts` resolves exclusively
+    // via the sibling project with `include: ["src/tests/.fixtures/**/*.ts"]` even when a decoy
+    // exists under `gen-app/tests/.fixtures/fixture.ts`.
+    let dir_hidden = temp_dir("shared_rootdirs_hidden_dot_dir_cli");
+    write_file(
+        &dir_hidden,
+        "tsconfig.json",
+        r#"{
+  "files": [],
+  "references": [
+    { "path": "./tsconfig.app.json" },
+    { "path": "./tsconfig.fixtures.json" }
+  ]
+}"#,
+    );
+    write_file(
+        &dir_hidden,
+        "tsconfig.app.json",
+        r#"{
+  "include": ["**/tests"],
+  "compilerOptions": { "rootDirs": ["src", "gen-app"] }
+}"#,
+    );
+    write_file(
+        &dir_hidden,
+        "tsconfig.fixtures.json",
+        r#"{
+  "include": ["src/tests/.fixtures/**/*.ts"],
+  "compilerOptions": { "rootDirs": ["src", "gen-fixtures"] }
+}"#,
+    );
+    write_file(
+        &dir_hidden,
+        "src/tests/normal.ts",
+        "import { f } from './fixture'; export const n = f;\n",
+    );
+    write_file(
+        &dir_hidden,
+        "gen-app/tests/fixture.ts",
+        "export const f = 'app-normal';\n",
+    );
+    write_file(
+        &dir_hidden,
+        "src/tests/.fixtures/a.ts",
+        "import { f } from './fixture'; export const a = f;\n",
+    );
+    // Decoy file under gen-app/tests/.fixtures/ must NOT shadow gen-fixtures/tests/.fixtures/fixture.ts
+    write_file(
+        &dir_hidden,
+        "gen-app/tests/.fixtures/fixture.ts",
+        "export const f = 'wrong-app-hidden';\n",
+    );
+    write_file(
+        &dir_hidden,
+        "gen-fixtures/tests/.fixtures/fixture.ts",
+        "import './a'; export const f = 'fixtures-hidden';\n",
+    );
+
+    let out_hidden = dir_hidden.join("out.json");
+    let out_d = run_dpdm(
+        &[
+            "--tsconfig",
+            "tsconfig.json",
+            "--no-progress",
+            "--exit-code",
+            "circular:1",
+            "-o",
+            out_hidden.to_str().unwrap(),
+            "src/tests/normal.ts",
+            "src/tests/.fixtures/a.ts",
+        ],
+        &dir_hidden,
+    );
+    assert_eq!(out_d.status.code(), Some(1));
+    let json_d: Value = serde_json::from_str(&fs::read_to_string(&out_hidden).unwrap()).unwrap();
+    assert_eq!(
+        json_d["tree"]["src/tests/normal.ts"][0]["id"].as_str(),
+        Some("gen-app/tests/fixture.ts")
+    );
+    assert_eq!(
+        json_d["tree"]["src/tests/.fixtures/a.ts"][0]["id"].as_str(),
+        Some("gen-fixtures/tests/.fixtures/fixture.ts")
+    );
+    assert_eq!(
+        json_d["circulars"],
+        serde_json::json!([["gen-fixtures/tests/.fixtures/fixture.ts", "src/tests/.fixtures/a.ts"]])
+    );
+    let _ = fs::remove_dir_all(&dir_hidden);
 }
 
 #[cfg(unix)]
