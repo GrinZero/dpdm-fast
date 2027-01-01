@@ -52,6 +52,8 @@ pub struct ParseOptions {
     pub exclude: Regex,
     pub tsconfig: Option<String>,
     #[serde(skip)]
+    pub tsconfig_is_explicit: Option<bool>,
+    #[serde(skip)]
     pub progress: Option<Progress>,
     #[serde(skip)]
     pub on_progress: Option<ProgressCallback>,
@@ -89,6 +91,7 @@ impl Default for ParseOptions {
             include: Regex::new(".*").unwrap(),
             exclude: Regex::new("node_modules").unwrap(),
             tsconfig: None,
+            tsconfig_is_explicit: None,
             progress: None,
             on_progress: None,
             symbol: false,

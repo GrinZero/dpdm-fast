@@ -2,11 +2,11 @@ use clap::{ArgAction, CommandFactory, Parser};
 use colored::Colorize;
 use crate::config::{load_config, Config};
 use crate::parser::consts::DependencyKind;
-use crate::parser::parser::{glob_files, parse_dependency_tree_sync};
+use crate::parser::parser::{glob_files, try_parse_dependency_tree_sync};
 use crate::parser::types::{DependencyTree, IsModule, ParseOptions, Progress, SymbolTree};
 use crate::utils;
 use crate::utils::fs_cache::{EntryKind, FsCache};
-use crate::utils::options::normalize_ext_list;
+use crate::utils::options::{normalize_ext_list, try_normalize_options};
 use crate::utils::path::{join_paths, normalize_slashes, relative_path};
 use crate::utils::pretty::pretty_tree;
 use crate::utils::progress::default_progress_enabled;
@@ -830,9 +830,7 @@ where
 
     let tsconfig = args.tsconfig.clone().or_else(|| config.tsconfig.clone());
 
-    let progress = Progress::start(show_progress);
-
-    let options = ParseOptions {
+    let raw_options = ParseOptions {
         cwd: cwd.clone(),
         context: context.clone(),
         extensions,
@@ -840,22 +838,41 @@ where
         include,
         exclude,
         tsconfig,
+        tsconfig_is_explicit: None,
         transform,
         symbol,
         skip_dynamic_imports: skip_dynamic_imports.as_deref() == Some("tree"),
         is_module: IsModule::Unknown,
-        progress: Some(progress.clone()),
+        progress: None,
         on_progress: None,
     };
 
+    let mut options = match try_normalize_options(Some(raw_options)) {
+        Ok(opts) => opts,
+        Err(err) => {
+            eprintln!("{}", err);
+            return 1;
+        }
+    };
+
+    let progress = Progress::start(show_progress);
+    options.progress = Some(progress.clone());
+
     let t_before_parse = t_main.elapsed();
-    let parse_res = parse_dependency_tree_sync(&files, &options);
+    let parse_res = match try_parse_dependency_tree_sync(&files, &options) {
+        Ok(res) => res,
+        Err(err) => {
+            progress.fail(&err);
+            return 1;
+        }
+    };
     let t_after_parse = t_main.elapsed();
 
     let dependency_tree: DependencyTree = parse_res.tree;
     let symbol_tree: SymbolTree = parse_res.symbol_tree;
     let entries: Vec<String> = parse_res.entries;
     let fs_cache = parse_res.fs_cache;
+    let tsconfig_diagnostics = parse_res.tsconfig_diagnostics;
 
     if dependency_tree.is_empty() {
         progress.fail("No entry files were matched.");
@@ -980,12 +997,12 @@ where
     }
 
     if show_warning {
+        let mut warnings = parse_warnings(&dependency_tree, &warning_options);
+        for diag in &tsconfig_diagnostics {
+            warnings.push(diag.format_warning(&context));
+        }
         let _ = writeln!(out, "\n{}", "• Warnings".bold().yellow());
-        let _ = writeln!(
-            out,
-            "{}",
-            utils::pretty::pretty_warning(&parse_warnings(&dependency_tree, &warning_options), "  ")
-        );
+        let _ = writeln!(out, "{}", utils::pretty::pretty_warning(&warnings, "  "));
     }
 
     if let Some(detect_unused) = detect_unused_files_from {

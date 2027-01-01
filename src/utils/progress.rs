@@ -2,7 +2,7 @@ use parking_lot::{Condvar, Mutex};
 use std::env;
 use std::io::{self, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -20,6 +20,48 @@ const SYNC_OUTPUT_END: &str = "\x1b[?2026l";
 const HIDE_CURSOR: &str = "\x1b[?25l";
 const SHOW_CURSOR: &str = "\x1b[?25h";
 const CLEAR_LINE: &str = "\r\x1b[2K";
+const PANIC_RESTORE_SEQ: &[u8] = b"\r\x1b[2K\x1b[?25h\x1b[?2026l";
+
+static HIDDEN_CURSOR_COUNT: AtomicUsize = AtomicUsize::new(0);
+static PANIC_HOOK_INSTALLED: Once = Once::new();
+
+fn restore_cursor_if_hidden_on_panic() {
+    if HIDDEN_CURSOR_COUNT.swap(0, Ordering::AcqRel) > 0 {
+        let mut stderr = io::stderr();
+        let _ = stderr.write_all(PANIC_RESTORE_SEQ);
+        let _ = stderr.flush();
+    }
+}
+
+fn install_cursor_panic_hook() {
+    PANIC_HOOK_INSTALLED.call_once(|| {
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore_cursor_if_hidden_on_panic();
+            prev_hook(info);
+        }));
+    });
+}
+
+fn acquire_hidden_cursor_guard() {
+    HIDDEN_CURSOR_COUNT.fetch_add(1, Ordering::AcqRel);
+    install_cursor_panic_hook();
+}
+
+fn release_hidden_cursor_guard() {
+    let mut cur = HIDDEN_CURSOR_COUNT.load(Ordering::Acquire);
+    while cur > 0 {
+        match HIDDEN_CURSOR_COUNT.compare_exchange_weak(
+            cur,
+            cur - 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(next) => cur = next,
+        }
+    }
+}
 
 #[cfg(unix)]
 static SIGINT_GUARD_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -460,6 +502,7 @@ impl Progress {
                 let _ = stderr.write_all(HIDE_CURSOR.as_bytes());
                 let _ = stderr.flush();
                 state.cursor_hidden.store(true, Ordering::Release);
+                acquire_hidden_cursor_guard();
             }
 
             let join = thread::Builder::new()
@@ -563,6 +606,9 @@ impl Progress {
             );
             let _ = stderr.flush();
         }
+        if was_hidden {
+            release_hidden_cursor_guard();
+        }
         uninstall_sigint_guard(self.state.sigint_installed.swap(false, Ordering::AcqRel));
     }
 
@@ -603,6 +649,9 @@ impl Progress {
         let mut stderr = io::stderr().lock();
         let _ = stderr.write_all(line.as_bytes());
         let _ = stderr.flush();
+        if was_hidden {
+            release_hidden_cursor_guard();
+        }
         uninstall_sigint_guard(self.state.sigint_installed.swap(false, Ordering::AcqRel));
     }
 
@@ -705,5 +754,26 @@ mod tests {
         p.on_end();
         assert_eq!(p.counts(), (2, 2));
         p.stop();
+    }
+
+    #[test]
+    fn fail_restores_hidden_cursor_guard_and_clears_state() {
+        let p = Progress::start(false);
+        p.state.cursor_hidden.store(true, Ordering::Release);
+        acquire_hidden_cursor_guard();
+        assert!(HIDDEN_CURSOR_COUNT.load(Ordering::Acquire) >= 1);
+
+        p.fail("specified tsconfig \"missing.json\" is not a file");
+        assert!(!p.state.cursor_hidden.load(Ordering::Acquire));
+        assert!(p.state.finished.load(Ordering::Acquire));
+        assert_eq!(HIDDEN_CURSOR_COUNT.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn panic_hook_restore_clears_hidden_cursor_guard() {
+        acquire_hidden_cursor_guard();
+        assert!(HIDDEN_CURSOR_COUNT.load(Ordering::Acquire) >= 1);
+        restore_cursor_if_hidden_on_panic();
+        assert_eq!(HIDDEN_CURSOR_COUNT.load(Ordering::Acquire), 0);
     }
 }

@@ -694,4 +694,56 @@ describe('parser', () => {
       ]);
     }
   });
+
+  it('should reject parseDependencyTree on malformed explicit tsconfig and succeed on malformed auto-discovered tsconfig', async () => {
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'dpdm-tsconfig-errors-'),
+    );
+    try {
+      fs.writeFileSync(
+        path.join(tmpDir, 'index.ts'),
+        "import './dep';\n",
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'dep.ts'),
+        'export const dep = 1;\n',
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'tsconfig.json'),
+        '{\n  "compilerOptions": {\n    "paths": { broken }\n  }\n}\n',
+      );
+
+      // Explicit malformed tsconfig rejects Promise with path & line/column details
+      await expect(
+        parseDependencyTree('index.ts', {
+          cwd: tmpDir,
+          tsconfig: 'tsconfig.json',
+        }),
+      ).rejects.toThrow(/tsconfig\.json.*line 3/i);
+
+      // Explicit directory tsconfig rejects Promise
+      fs.mkdirSync(path.join(tmpDir, 'subdir'));
+      await expect(
+        parseDependencyTree('index.ts', {
+          cwd: tmpDir,
+          tsconfig: 'subdir',
+        }),
+      ).rejects.toThrow(/not a file/i);
+
+      // Auto-discovered malformed tsconfig does not reject
+      const tree = await parseDependencyTree('index.ts', {
+        cwd: tmpDir,
+      });
+      expect(tree['index.ts']).toEqual([
+        {
+          issuer: 'index.ts',
+          request: './dep',
+          kind: DependencyKind.StaticImport,
+          id: 'dep.ts',
+        },
+      ]);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

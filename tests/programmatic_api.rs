@@ -468,3 +468,62 @@ fn programmatic_resolver_glob_and_config() {
     assert!(empty_cfg.files.is_none());
     let _ = fs::remove_dir_all(&empty_dir);
 }
+
+#[test]
+fn programmatic_explicit_vs_auto_discovered_malformed_tsconfig() {
+    let dir = std::env::temp_dir().join(format!(
+        "dpdm_rust_tsconfig_diag_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(dir.join("src/index.ts"), "import './a';\nimport './b';\n").unwrap();
+    fs::write(dir.join("src/a.ts"), "export const a = 1;\n").unwrap();
+    fs::write(dir.join("src/b.ts"), "export const b = 2;\n").unwrap();
+    fs::write(
+        dir.join("tsconfig.json"),
+        "{\n  \"compilerOptions\": {\n    \"paths\": { broken }\n  }\n}\n",
+    )
+    .unwrap();
+
+    // Auto-discovered context/tsconfig.json: succeeds and reports 1 deduplicated diagnostic
+    let auto_opts = ParseOptions {
+        cwd: dir.to_string_lossy().into_owned(),
+        ..ParseOptions::default()
+    };
+    let normalized_auto = try_normalize_options(Some(auto_opts.clone())).unwrap();
+    assert_eq!(normalized_auto.tsconfig_is_explicit, Some(false));
+    let auto_res = try_parse_dependency_tree_sync(&["src/index.ts".into()], &auto_opts)
+        .expect("auto-discovered broken tsconfig should not fail fast");
+    assert_eq!(auto_res.tsconfig_diagnostics.len(), 1);
+    assert!(auto_res.tsconfig_diagnostics[0]
+        .to_string()
+        .contains("line 3"));
+
+    // Explicit tsconfig: fails fast with path and line/column
+    let explicit_opts = ParseOptions {
+        cwd: dir.to_string_lossy().into_owned(),
+        tsconfig: Some("tsconfig.json".into()),
+        ..ParseOptions::default()
+    };
+    let normalized_explicit = try_normalize_options(Some(explicit_opts.clone())).unwrap();
+    assert_eq!(normalized_explicit.tsconfig_is_explicit, Some(true));
+    let err = try_parse_dependency_tree_sync(&["src/index.ts".into()], &explicit_opts)
+        .err()
+        .expect("explicit broken tsconfig must fail fast");
+    assert!(err.contains("tsconfig.json"), "unexpected err: {}", err);
+    assert!(err.contains("line 3"), "unexpected err: {}", err);
+
+    // Explicit directory tsconfig: fails fast with not a file
+    let dir_opts = ParseOptions {
+        cwd: dir.to_string_lossy().into_owned(),
+        tsconfig: Some("src".into()),
+        ..ParseOptions::default()
+    };
+    let dir_err = try_parse_dependency_tree_sync(&["src/index.ts".into()], &dir_opts)
+        .err()
+        .expect("directory tsconfig must fail fast");
+    assert!(dir_err.contains("not a file"), "unexpected err: {}", dir_err);
+
+    let _ = fs::remove_dir_all(&dir);
+}
