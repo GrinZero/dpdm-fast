@@ -16,6 +16,7 @@ export interface ParseOptions {
   onProgress: (event: 'start' | 'end', target: string) => void;
   transform: boolean;
   skipDynamicImports: boolean;
+  enableComments: boolean;
 }
 
 export interface WarningOptions {
@@ -42,6 +43,7 @@ export interface Config {
   progress?: boolean;
   detectUnusedFilesFrom?: string;
   skipDynamicImports?: 'tree' | 'circular';
+  enableComments?: boolean;
   skipImports?: string | string[];
   groupByPackage?: boolean;
   ignoreMissWarning?: string | string[];

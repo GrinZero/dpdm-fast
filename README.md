@@ -23,16 +23,16 @@
 
 ## Highlights
 
-`dpdm-fast` is a high-performance static dependency analyzer built with **Rust** and **SWC**, delivering 10x+ faster analysis as a compatible **superset of `dpdm` v4.3+**.
+`dpdm-fast` is a high-performance static dependency analyzer built with **Rust** and **SWC**, delivering 10x+ faster analysis as a compatible **superset of `dpdm` v5.0+**.
 
-- Supports `CommonJS` and `ESM`.
+- Supports `CommonJS` and `ESM` (including `.ts`, `.tsx`, `.mts`, `.cts`, `.mjs`, `.cjs`, `.js`, `.jsx`, and `.json` by default).
 - Full `JavaScript` and `TypeScript` support:
   - Supports TypeScript [path mapping](https://www.typescriptlang.org/docs/handbook/module-resolution.html#path-mapping), `extends`, package-local `tsconfig.json`, and TypeScript project references (`references`).
-  - Supports NodeNext ESM extension resolution (e.g. `./b.js` → `./b.ts`).
+  - Supports NodeNext ESM extension resolution (e.g. `./b.js` → `./b.ts`, `./b.mjs` → `./b.mts`, `./b.cjs` → `./b.cts`).
   - Supports ignoring TypeScript type-only dependencies (`-T` / `--transform`) while preserving side-effect imports.
   - Supports symbol-level dependency analysis (`-S` / `--symbol`, `dpdm-fast` extension).
 - Supports `dpdm.config.ts` and JavaScript/JSON config files (`--config` / `defineConfig`).
-- Supports inline `// @dpdm-ignore` comments, `--skip-imports`, `--ignore-miss-warning`, `--ignore-skip-warning`, `--cwd`, and `--group-by-package`.
+- Supports inline `// @dpdm-ignore` comments (opt-in via `--enable-comments` / `enableComments: true`, disabled by default to match `dpdm` v5.0), `--skip-imports`, `--ignore-miss-warning`, `--ignore-skip-warning`, `--cwd`, and `--group-by-package`.
 - Fast: powered by `Rust`, a zero-copy SIMD JS/TS/TSX scanner, directory-cached module resolution, and a lock-free upstream-aligned progress spinner (enabled automatically in interactive TTYs outside CI; pass `--no-progress` to disable).
 - Stable output: deterministic dependency analysis for TypeScript and JavaScript projects.
 
@@ -180,15 +180,20 @@ dpdm 'src/**/*.{ts,tsx}' --warning false --tree false --exit-code circular:1 -T 
     `dpdm.config.js`, or `dpdm.config.json` in the working directory. CLI
     options override config file values.
 
-12. Ignore imports from source comments:
+12. Ignore imports from source comments (disabled by default; enable with `--enable-comments` or `enableComments: true`):
 
     ```typescript
     // @dpdm-ignore
     import './intentional-cycle';
     ```
 
+    ```bash
+    dpdm --enable-comments ./src/index.ts
+    ```
+
     The `@dpdm-ignore` comment can be placed before an `import`, `export`,
-    `require()`, or dynamic `import()` dependency.
+    `require()`, or dynamic `import()` dependency. Pass `--no-enable-comments`
+    or `--enable-comments false` to override a config file setting.
 
 13. Ignore selected warnings:
 
@@ -263,6 +268,10 @@ Options:
           Ignore skip warnings whose skipped file matches any specified regexp
       --group-by-package
           Print dependencies and circulars grouped by nearest package.json
+      --enable-comments
+          Honor `@dpdm-ignore` comments to ignore dependencies
+      --no-enable-comments
+          Do not honor `@dpdm-ignore` comments
   -h, --help
           Print help
   -V, --version
@@ -312,6 +321,7 @@ parseDependencyTree('./index', {/* options, see below */}).then((tree) => {
      onProgress: (event: 'start' | 'end', target: string) => void;
      transform: boolean;
      skipDynamicImports: boolean;
+     enableComments: boolean;
    }
 
    export declare function defineConfig(config: Config): Config;
@@ -335,6 +345,7 @@ parseDependencyTree('./index', {/* options, see below */}).then((tree) => {
      progress?: boolean;
      detectUnusedFilesFrom?: string;
      skipDynamicImports?: 'tree' | 'circular';
+     enableComments?: boolean;
      skipImports?: string | string[];
      groupByPackage?: boolean;
      ignoreMissWarning?: string | string[];

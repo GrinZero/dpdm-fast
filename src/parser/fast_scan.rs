@@ -156,6 +156,7 @@ pub fn scan_dependencies<'a>(
     file_path: &str,
     transform: bool,
     skip_dynamic_imports: bool,
+    enable_comments: bool,
 ) -> ScanOutcome<'a> {
     let bytes = src.as_bytes();
     if bytes.is_empty() {
@@ -173,7 +174,7 @@ pub fn scan_dependencies<'a>(
 
     let is_ts = is_ts_file_ext(file_path);
     let do_transform = transform && is_ts;
-    let has_ignore = memmem::find(bytes, b"@dpdm-ignore").is_some();
+    let has_ignore = enable_comments && memmem::find(bytes, b"@dpdm-ignore").is_some();
 
     let mut scanner = FastScanner {
         bytes,
@@ -2487,7 +2488,7 @@ const cjs = require('./cjs');
 obj.require('./not-cjs');
 export async function f() { return import('./dyn'); }
 "#;
-        let ScanOutcome::Deps(deps) = scan_dependencies(code, "a.ts", false, false) else {
+        let ScanOutcome::Deps(deps) = scan_dependencies(code, "a.ts", false, false, false) else {
             panic!("should not fallback");
         };
         let reqs: Vec<(&str, &DependencyKind)> = deps
@@ -2519,7 +2520,7 @@ import { UnusedType } from './type-only-usage';
 
 export const used: OnlyType | InlineType | UnusedType = runtimeValue;
 "#;
-        let ScanOutcome::Deps(deps) = scan_dependencies(code, "index.ts", true, false) else {
+        let ScanOutcome::Deps(deps) = scan_dependencies(code, "index.ts", true, false, false) else {
             panic!("should not fallback");
         };
         let reqs: Vec<&str> = deps.iter().map(|d| d.request.as_ref()).collect();
@@ -2543,10 +2544,26 @@ export async function load() {
   return import('../../ui/src');
 }
 "#;
-        let ScanOutcome::Deps(deps) = scan_dependencies(code, "index.ts", false, false) else {
+        let ScanOutcome::Deps(deps) = scan_dependencies(code, "index.ts", false, false, true) else {
             panic!("should not fallback");
         };
         assert!(deps.is_empty(), "got: {:?}", deps);
+
+        let ScanOutcome::Deps(kept_deps) =
+            scan_dependencies(code, "index.ts", false, false, false)
+        else {
+            panic!("should not fallback");
+        };
+        let kept_reqs: Vec<&str> = kept_deps.iter().map(|d| d.request.as_ref()).collect();
+        assert_eq!(
+            kept_reqs,
+            vec![
+                "./cycle-b",
+                "../../shared/src/dep",
+                "../../ui/src",
+                "../../ui/src"
+            ]
+        );
     }
 
     #[test]
@@ -2567,7 +2584,7 @@ export function Page(props: OnlyPropType) {
   );
 }
 "#;
-        let ScanOutcome::Deps(deps) = scan_dependencies(code, "page.tsx", true, false) else {
+        let ScanOutcome::Deps(deps) = scan_dependencies(code, "page.tsx", true, false, false) else {
             panic!("should not fallback");
         };
         let reqs: Vec<&str> = deps.iter().map(|d| d.request.as_ref()).collect();
@@ -2582,7 +2599,7 @@ export const Example = () => (
     <div style={{ background: cssVar.colorBgLayout }} />
 );
 "#;
-        let ScanOutcome::Deps(deps) = scan_dependencies(code, "example.tsx", true, false) else {
+        let ScanOutcome::Deps(deps) = scan_dependencies(code, "example.tsx", true, false, false) else {
             panic!("should not fallback");
         };
         assert_eq!(deps.len(), 1);
@@ -2602,7 +2619,7 @@ export const Example = (ignore: boolean) => (
     })()}</div>
 );
 "#;
-        let ScanOutcome::Deps(deps) = scan_dependencies(code, "example.tsx", true, false) else {
+        let ScanOutcome::Deps(deps) = scan_dependencies(code, "example.tsx", true, false, false) else {
             panic!("should not fallback");
         };
         assert_eq!(deps.len(), 1);
@@ -2627,7 +2644,7 @@ export const guide = wrap((kind) => {
   }
 });
 "#;
-        let ScanOutcome::Deps(deps) = scan_dependencies(code, "entry.tsx", true, false) else {
+        let ScanOutcome::Deps(deps) = scan_dependencies(code, "entry.tsx", true, false, false) else {
             panic!("should not fallback");
         };
         let reqs: Vec<(&str, &DependencyKind)> =
@@ -2638,7 +2655,7 @@ export const guide = wrap((kind) => {
     #[test]
     fn transform_defers_ambiguous_typeof_import_to_swc() {
         let ScanOutcome::Deps(type_deps) =
-            scan_dependencies("type T = typeof import('./types');", "example.ts", true, false)
+            scan_dependencies("type T = typeof import('./types');", "example.ts", true, false, false)
         else {
             panic!("type alias should be skipped directly without fallback");
         };
@@ -2649,6 +2666,7 @@ export const guide = wrap((kind) => {
                 "export const result = typeof import('./runtime');",
                 "example.ts",
                 true,
+                false,
                 false
             ),
             ScanOutcome::FallbackToSwc
@@ -2660,6 +2678,7 @@ export const guide = wrap((kind) => {
             scan_dependencies(
                 "export interface Options { store?: typeof import('./store').store }\nexport const key = 1;",
                 "handler.ts",
+                false,
                 false,
                 false
             ),
@@ -2673,6 +2692,7 @@ export const guide = wrap((kind) => {
                 "export const x = fn<string, import('./store').Store>();",
                 "generic.ts",
                 true,
+                false,
                 false
             ),
             ScanOutcome::FallbackToSwc
@@ -2699,7 +2719,7 @@ export async function initPicGo(configFilePath: string): Promise<void> {
   logger = instance.log
 }
 "#;
-        let ScanOutcome::Deps(deps) = scan_dependencies(code_let, "index.ts", true, false) else {
+        let ScanOutcome::Deps(deps) = scan_dependencies(code_let, "index.ts", true, false, false) else {
             panic!("should not fallback");
         };
         let reqs: Vec<&str> = deps.iter().map(|d| d.request.as_ref()).collect();
@@ -2724,7 +2744,7 @@ export async function getCustomClaimsRecords(): Promise<CustomClaim[]> {
     .filter(c => !PROTECTED_CLAIMS_SET.has(c.claim))
 }
 "#;
-        let ScanOutcome::Deps(deps2) = scan_dependencies(code_satisfies, "claims.ts", true, false)
+        let ScanOutcome::Deps(deps2) = scan_dependencies(code_satisfies, "claims.ts", true, false, false)
         else {
             panic!("should not fallback");
         };
@@ -2747,7 +2767,7 @@ export class Builder {
   }
 }
 "#;
-        let ScanOutcome::Deps(deps3) = scan_dependencies(code_class, "builder.ts", true, false)
+        let ScanOutcome::Deps(deps3) = scan_dependencies(code_class, "builder.ts", true, false, false)
         else {
             panic!("should not fallback");
         };
@@ -2769,7 +2789,7 @@ export function check(a: unknown, b: unknown) {
   return stringCompare(x, String(y)) && z && obj
 }
 "#;
-        let ScanOutcome::Deps(deps4) = scan_dependencies(code_as, "url.ts", true, false) else {
+        let ScanOutcome::Deps(deps4) = scan_dependencies(code_as, "url.ts", true, false, false) else {
             panic!("should not fallback");
         };
         let reqs4: Vec<&str> = deps4.iter().map(|d| d.request.as_ref()).collect();
@@ -2788,7 +2808,7 @@ let value: TypeA
 
 export const out = runtimeFn()
 "#;
-        let ScanOutcome::Deps(deps) = scan_dependencies(code, "union.ts", true, false) else {
+        let ScanOutcome::Deps(deps) = scan_dependencies(code, "union.ts", true, false, false) else {
             panic!("should not fallback");
         };
         let reqs: Vec<&str> = deps.iter().map(|d| d.request.as_ref()).collect();
@@ -2812,7 +2832,7 @@ export type MultilineAlias =
 
 export const marker = 1;
 "#;
-        let ScanOutcome::Deps(deps) = scan_dependencies(code, "types.ts", true, false) else {
+        let ScanOutcome::Deps(deps) = scan_dependencies(code, "types.ts", true, false, false) else {
             panic!("should not fallback");
         };
         assert!(deps.is_empty(), "expected no runtime deps, got: {:?}", deps);
@@ -2831,7 +2851,7 @@ export function guard(x: unknown) {
 }
 "#;
         // Must either keep both imports directly or safely fall back to SWC
-        match scan_dependencies(code, "guard.ts", true, false) {
+        match scan_dependencies(code, "guard.ts", true, false, false) {
             ScanOutcome::FallbackToSwc => {}
             ScanOutcome::Deps(deps) => {
                 let reqs: Vec<&str> = deps.iter().map(|d| d.request.as_ref()).collect();
@@ -2848,7 +2868,7 @@ import { make } from './factory';
 import { Value } from './b';
 export class Result extends make()({ cause: Value }) {}
 "#;
-        let ScanOutcome::Deps(deps) = scan_dependencies(repro, "a.ts", true, false) else {
+        let ScanOutcome::Deps(deps) = scan_dependencies(repro, "a.ts", true, false, false) else {
             panic!("should not fallback");
         };
         let reqs: Vec<&str> = deps.iter().map(|d| d.request.as_ref()).collect();
@@ -2871,7 +2891,7 @@ export class FileOutputError extends Schema.TaggedError<FileOutputError>()(
 }
 "#;
         let ScanOutcome::Deps(deps_effect) =
-            scan_dependencies(effect_pattern, "fileOutput.ts", true, false)
+            scan_dependencies(effect_pattern, "fileOutput.ts", true, false, false)
         else {
             panic!("should not fallback");
         };
@@ -2910,7 +2930,7 @@ export class Result<T extends BoundType>
 }
 "#;
         let ScanOutcome::Deps(deps_combined) =
-            scan_dependencies(combined, "combined.ts", true, false)
+            scan_dependencies(combined, "combined.ts", true, false, false)
         else {
             panic!("should not fallback");
         };
@@ -2928,7 +2948,7 @@ import { SecondTypeOnly } from './second-type-only';
 export class Sub extends Base<TypeOnly, SecondTypeOnly> {}
 "#;
         let ScanOutcome::Deps(deps_base) =
-            scan_dependencies(generic_base, "sub.ts", true, false)
+            scan_dependencies(generic_base, "sub.ts", true, false, false)
         else {
             panic!("should not fallback");
         };
@@ -2956,7 +2976,7 @@ export class Outer extends mixin(class Inner {
 export const Anon = class extends make()({ cause: ExprVal }) {};
 "#;
         let ScanOutcome::Deps(deps_nested) =
-            scan_dependencies(nested_classes, "nested.ts", true, false)
+            scan_dependencies(nested_classes, "nested.ts", true, false, false)
         else {
             panic!("should not fallback");
         };
@@ -2971,7 +2991,7 @@ export const config = {
   nested: { cause: Value },
 };
 "#;
-        let ScanOutcome::Deps(deps_key) = scan_dependencies(class_key, "obj.ts", true, false)
+        let ScanOutcome::Deps(deps_key) = scan_dependencies(class_key, "obj.ts", true, false, false)
         else {
             panic!("should not fallback");
         };
@@ -2987,14 +3007,14 @@ export function test(Foo: number) {
   return Foo;
 }
 "#;
-        let outcome = scan_dependencies(code, "shadow.ts", true, false);
+        let outcome = scan_dependencies(code, "shadow.ts", true, false, false);
         assert!(matches!(outcome, ScanOutcome::FallbackToSwc));
 
         let code2 = r#"
 import { Foo } from './foo';
 export const fn = (Foo) => Foo;
 "#;
-        let outcome2 = scan_dependencies(code2, "arrow_shadow.ts", true, false);
+        let outcome2 = scan_dependencies(code2, "arrow_shadow.ts", true, false, false);
         assert!(matches!(outcome2, ScanOutcome::FallbackToSwc));
     }
 }

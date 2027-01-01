@@ -154,13 +154,40 @@ describe('util', () => {
 
   it('should normalize parse options', () => {
     const monorepo = path.join(__dirname, '../fixtures/parser/monorepo');
+    const defaults = normalizeOptions({ cwd: monorepo });
+    expect(defaults.extensions).toEqual([
+      '',
+      '.ts',
+      '.tsx',
+      '.mts',
+      '.cts',
+      '.mjs',
+      '.cjs',
+      '.js',
+      '.jsx',
+      '.json',
+    ]);
+    expect(defaults.js).toEqual([
+      '.ts',
+      '.tsx',
+      '.mts',
+      '.cts',
+      '.mjs',
+      '.cjs',
+      '.js',
+      '.jsx',
+    ]);
+    expect(defaults.enableComments).toBe(false);
+
     const normalized = normalizeOptions({
       cwd: monorepo,
       extensions: ['.ts', '.js'],
+      enableComments: true,
     });
     expect(normalized.cwd).toBe(monorepo);
     expect(normalized.context).toBe(monorepo);
     expect(normalized.extensions).toEqual(['', '.ts', '.js']);
+    expect(normalized.enableComments).toBe(true);
     expect(normalized.tsconfig).toBe(path.join(monorepo, 'tsconfig.json'));
 
     expect(() =>

@@ -83,6 +83,8 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skip_dynamic_imports: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_comments: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub skip_imports: Option<StringOrVec>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group_by_package: Option<bool>,
