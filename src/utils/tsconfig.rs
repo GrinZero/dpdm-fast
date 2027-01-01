@@ -862,6 +862,64 @@ impl TsConfigProject {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TsConfigErrorKind {
+    Io(String),
+    Parse {
+        message: String,
+        line: usize,
+        column: usize,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TsConfigError {
+    pub path: PathBuf,
+    pub kind: TsConfigErrorKind,
+}
+
+pub type TsConfigDiagnostic = TsConfigError;
+
+impl TsConfigError {
+    pub fn format_warning(&self, context: &str) -> String {
+        let display_path =
+            crate::utils::shorten::shorten_path(&self.path.to_string_lossy(), context);
+        match &self.kind {
+            TsConfigErrorKind::Io(msg) => {
+                format!("tsconfig \"{}\": failed to read ({})", display_path, msg)
+            }
+            TsConfigErrorKind::Parse { message, .. } => {
+                format!("tsconfig \"{}\": {}", display_path, message)
+            }
+        }
+    }
+}
+
+impl fmt::Display for TsConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.kind {
+            TsConfigErrorKind::Io(msg) => {
+                write!(
+                    f,
+                    "Failed to read tsconfig \"{}\": {}",
+                    self.path.display(),
+                    msg
+                )
+            }
+            TsConfigErrorKind::Parse { message, .. } => {
+                write!(
+                    f,
+                    "Failed to parse tsconfig \"{}\": {}",
+                    self.path.display(),
+                    message
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for TsConfigError {}
+
 pub struct TsConfigResolver {
     explicit_tsconfig: Option<PathBuf>,
     fallback_ts_search_dir: Option<PathBuf>,
@@ -870,6 +928,7 @@ pub struct TsConfigResolver {
     project_cache: DashMap<PathBuf, Arc<Vec<Arc<TsConfigProject>>>, FxBuildHasher>,
     nearest_cache: DashMap<PathBuf, Option<PathBuf>, FxBuildHasher>,
     context_project_cache: DashMap<PathBuf, Option<Arc<TsConfigProject>>, FxBuildHasher>,
+    diagnostics: DashMap<PathBuf, TsConfigDiagnostic, FxBuildHasher>,
 }
 
 impl Default for TsConfigResolver {
@@ -901,8 +960,17 @@ impl TsConfigResolver {
         fs_cache: Arc<FsCache>,
         fallback_ts_search_dir: Option<PathBuf>,
     ) -> Self {
-        let resolved_explicit =
-            explicit_tsconfig.map(|p| canonicalize_entry_path(&p, Some(&fs_cache)));
+        Self::try_with_fs_cache_and_cwd(explicit_tsconfig, false, fs_cache, fallback_ts_search_dir)
+            .expect("non-explicit tsconfig resolver initialization does not fail")
+    }
+
+    pub fn try_with_fs_cache_and_cwd(
+        tsconfig: Option<PathBuf>,
+        tsconfig_is_explicit: bool,
+        fs_cache: Arc<FsCache>,
+        fallback_ts_search_dir: Option<PathBuf>,
+    ) -> Result<Self, TsConfigError> {
+        let resolved_explicit = tsconfig.map(|p| canonicalize_entry_path(&p, Some(&fs_cache)));
         let resolver = Self {
             explicit_tsconfig: resolved_explicit.clone(),
             fallback_ts_search_dir,
@@ -911,11 +979,23 @@ impl TsConfigResolver {
             project_cache: DashMap::with_hasher(FxBuildHasher),
             nearest_cache: DashMap::with_hasher(FxBuildHasher),
             context_project_cache: DashMap::with_capacity_and_hasher(64, FxBuildHasher),
+            diagnostics: DashMap::with_hasher(FxBuildHasher),
         };
         if let Some(ref ts_path) = resolved_explicit {
-            let _ = resolver.get_or_load_projects(ts_path);
+            let _ = resolver.get_or_load_projects_checked(ts_path, tsconfig_is_explicit)?;
         }
-        resolver
+        Ok(resolver)
+    }
+
+    /// Return deduplicated tsconfig read/parse diagnostics sorted deterministically by path.
+    pub fn diagnostics(&self) -> Vec<TsConfigDiagnostic> {
+        let mut list: Vec<TsConfigDiagnostic> = self
+            .diagnostics
+            .iter()
+            .map(|entry| entry.value().clone())
+            .collect();
+        list.sort_by(|a, b| a.path.cmp(&b.path));
+        list
     }
 
     /// Explicitly override the TypeScript version used when evaluating `types@<range>`
@@ -924,6 +1004,7 @@ impl TsConfigResolver {
         self.ts_version_override = Some(version);
         self.project_cache.clear();
         self.context_project_cache.clear();
+        self.diagnostics.clear();
         if let Some(ref ts_path) = self.explicit_tsconfig {
             let _ = self.get_or_load_projects(ts_path);
         }
@@ -1072,8 +1153,17 @@ impl TsConfigResolver {
     }
 
     fn get_or_load_projects(&self, canonical_tsconfig: &Path) -> Arc<Vec<Arc<TsConfigProject>>> {
+        self.get_or_load_projects_checked(canonical_tsconfig, false)
+            .expect("non-explicit tsconfig load does not fail")
+    }
+
+    fn get_or_load_projects_checked(
+        &self,
+        canonical_tsconfig: &Path,
+        fail_on_root_error: bool,
+    ) -> Result<Arc<Vec<Arc<TsConfigProject>>>, TsConfigError> {
         if let Some(entry) = self.project_cache.get(canonical_tsconfig) {
-            return Arc::clone(entry.value());
+            return Ok(Arc::clone(entry.value()));
         }
         let loaded = Arc::new(
             load_tsconfig_projects_with_options(
@@ -1081,14 +1171,16 @@ impl TsConfigResolver {
                 Some(&self.fs_cache),
                 self.ts_version_override,
                 self.fallback_ts_search_dir.as_deref(),
-            )
+                fail_on_root_error,
+                Some(&self.diagnostics),
+            )?
             .into_iter()
             .map(Arc::new)
             .collect(),
         );
         self.project_cache
             .insert(canonical_tsconfig.to_path_buf(), Arc::clone(&loaded));
-        loaded
+        Ok(loaded)
     }
 }
 
@@ -1397,13 +1489,34 @@ impl<'de> Deserialize<'de> for RawTsConfigDoc {
     }
 }
 
-fn read_tsconfig_doc(tsconfig_path: &Path) -> Option<RawTsConfigDoc> {
-    let content = fs::read_to_string(tsconfig_path).ok()?;
+fn read_tsconfig_doc(tsconfig_path: &Path) -> Result<RawTsConfigDoc, TsConfigError> {
+    let content = fs::read_to_string(tsconfig_path).map_err(|err| TsConfigError {
+        path: tsconfig_path.to_path_buf(),
+        kind: TsConfigErrorKind::Io(err.to_string()),
+    })?;
     if let Ok(doc) = serde_json::from_str::<RawTsConfigDoc>(&content) {
-        return Some(doc);
+        return Ok(doc);
     }
     let cleaned = strip_jsonc_comments(&content, true);
-    serde_json::from_str::<RawTsConfigDoc>(&cleaned).ok()
+    serde_json::from_str::<RawTsConfigDoc>(&cleaned).map_err(|err| TsConfigError {
+        path: tsconfig_path.to_path_buf(),
+        kind: TsConfigErrorKind::Parse {
+            message: err.to_string(),
+            line: err.line(),
+            column: err.column(),
+        },
+    })
+}
+
+fn record_diagnostic(
+    diagnostics: Option<&DashMap<PathBuf, TsConfigDiagnostic, FxBuildHasher>>,
+    real_path: &Path,
+    err: &TsConfigError,
+) {
+    if let Some(map) = diagnostics {
+        map.entry(real_path.to_path_buf())
+            .or_insert_with(|| err.clone());
+    }
 }
 
 fn split_package_specifier(spec: &str) -> Option<(&str, &str)> {
@@ -2072,13 +2185,15 @@ struct RawParsedProject {
     exclude: InheritedOption<Vec<TsConfigPathValue>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_single_project_cached(
     tsconfig_path: &Path,
     ts_version: TsVersion,
     visited_extends: &mut HashSet<PathBuf>,
-    doc_cache: &mut FxHashMap<PathBuf, Option<RawTsConfigDoc>>,
+    doc_cache: &mut FxHashMap<PathBuf, Result<RawTsConfigDoc, TsConfigError>>,
     parsed_cache: &mut ParsedProjectCache,
     fs_cache: Option<&FsCache>,
+    diagnostics: Option<&DashMap<PathBuf, TsConfigDiagnostic, FxBuildHasher>>,
 ) -> Option<RawParsedProject> {
     let entry_path = canonicalize_entry_path(tsconfig_path, fs_cache);
     let real_path = match fs_cache {
@@ -2101,8 +2216,9 @@ fn parse_single_project_cached(
         .or_insert_with(|| read_tsconfig_doc(&real_path))
         .clone()
     {
-        Some(val) => val,
-        None => {
+        Ok(val) => val,
+        Err(err) => {
+            record_diagnostic(diagnostics, &real_path, &err);
             visited_extends.remove(&real_path);
             return None;
         }
@@ -2131,6 +2247,7 @@ fn parse_single_project_cached(
                 doc_cache,
                 parsed_cache,
                 fs_cache,
+                diagnostics,
             ) {
                 base_url.apply_override(parent_proj.base_url);
                 paths.apply_override(parent_proj.paths);
@@ -2310,23 +2427,29 @@ fn load_tsconfig_projects_with_options(
     fs_cache: Option<&FsCache>,
     ts_version_override: Option<(u32, u32, u32)>,
     fallback_ts_search_dir: Option<&Path>,
-) -> Vec<TsConfigProject> {
+    fail_on_root_error: bool,
+    diagnostics: Option<&DashMap<PathBuf, TsConfigDiagnostic, FxBuildHasher>>,
+) -> Result<Vec<TsConfigProject>, TsConfigError> {
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut projects: Vec<TsConfigProject> = Vec::new();
-    let mut doc_cache: FxHashMap<PathBuf, Option<RawTsConfigDoc>> = FxHashMap::default();
+    let mut doc_cache: FxHashMap<PathBuf, Result<RawTsConfigDoc, TsConfigError>> =
+        FxHashMap::default();
     let mut parsed_cache: ParsedProjectCache = FxHashMap::default();
 
     #[allow(clippy::too_many_arguments)]
     fn visit(
         current: &Path,
+        is_root: bool,
+        fail_on_root_error: bool,
         seen: &mut HashSet<PathBuf>,
         projects: &mut Vec<TsConfigProject>,
-        doc_cache: &mut FxHashMap<PathBuf, Option<RawTsConfigDoc>>,
+        doc_cache: &mut FxHashMap<PathBuf, Result<RawTsConfigDoc, TsConfigError>>,
         parsed_cache: &mut ParsedProjectCache,
         fs_cache: Option<&FsCache>,
         ts_version_override: Option<TsVersion>,
         fallback_ts_search_dir: Option<&Path>,
-    ) {
+        diagnostics: Option<&DashMap<PathBuf, TsConfigDiagnostic, FxBuildHasher>>,
+    ) -> Result<(), TsConfigError> {
         let entry_path = canonicalize_entry_path(current, fs_cache);
         let real_path = match fs_cache {
             Some(fc) => fc.canonicalize(&entry_path),
@@ -2334,17 +2457,24 @@ fn load_tsconfig_projects_with_options(
                 .unwrap_or_else(|_| entry_path.clone()),
         };
         if !seen.insert(entry_path.clone()) {
-            return;
+            return Ok(());
         }
-        let Some(doc) = doc_cache
+        let doc = match doc_cache
             .entry(real_path.clone())
             .or_insert_with(|| read_tsconfig_doc(&real_path))
             .clone()
-        else {
-            return;
+        {
+            Ok(val) => val,
+            Err(err) => {
+                if is_root && fail_on_root_error {
+                    return Err(err);
+                }
+                record_diagnostic(diagnostics, &real_path, &err);
+                return Ok(());
+            }
         };
         let Some(base_dir) = entry_path.parent() else {
-            return;
+            return Ok(());
         };
         let ts_version = resolve_effective_ts_version(
             base_dir,
@@ -2360,6 +2490,7 @@ fn load_tsconfig_projects_with_options(
             doc_cache,
             parsed_cache,
             fs_cache,
+            diagnostics,
         ) {
             projects.push(finalize_raw_project(raw, fs_cache));
         }
@@ -2367,6 +2498,8 @@ fn load_tsconfig_projects_with_options(
             let target = resolve_reference_tsconfig(base_dir, ref_path, fs_cache);
             visit(
                 &target,
+                false,
+                false,
                 seen,
                 projects,
                 doc_cache,
@@ -2374,12 +2507,16 @@ fn load_tsconfig_projects_with_options(
                 fs_cache,
                 ts_version_override,
                 fallback_ts_search_dir,
-            );
+                diagnostics,
+            )?;
         }
+        Ok(())
     }
 
     visit(
         tsconfig_path,
+        true,
+        fail_on_root_error,
         &mut seen,
         &mut projects,
         &mut doc_cache,
@@ -2387,12 +2524,14 @@ fn load_tsconfig_projects_with_options(
         fs_cache,
         ts_version_override,
         fallback_ts_search_dir,
-    );
-    projects
+        diagnostics,
+    )?;
+    Ok(projects)
 }
 
 pub fn load_tsconfig_projects(tsconfig_path: &Path) -> Vec<TsConfigProject> {
-    load_tsconfig_projects_with_options(tsconfig_path, None, None, None)
+    load_tsconfig_projects_with_options(tsconfig_path, None, None, None, false, None)
+        .unwrap_or_default()
 }
 
 pub fn find_nearest_tsconfig(context_dir: &Path) -> Option<PathBuf> {
@@ -4369,6 +4508,149 @@ mod tests {
             .resolve_project_arc(&dir.join("releases/r1"))
             .unwrap();
         assert_eq!(proj.paths[0].0, "@r1/*");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_tsconfig_doc_returns_typed_io_and_parse_errors_and_preserves_jsonc() {
+        let dir = make_temp_dir("read_tsconfig_doc_typed_errors");
+
+        // 1. Missing file -> Io error with path
+        let missing = dir.join("missing.json");
+        let io_err = read_tsconfig_doc(&missing).err().unwrap();
+        assert_eq!(io_err.path, missing);
+        assert!(matches!(io_err.kind, TsConfigErrorKind::Io(_)));
+        assert!(io_err.to_string().contains("missing.json"));
+
+        // 2. Valid JSONC with comments and trailing commas -> Ok
+        let valid_jsonc = dir.join("tsconfig.valid.json");
+        fs::write(
+            &valid_jsonc,
+            r#"{
+  // line comment
+  "compilerOptions": {
+    /* block comment */
+    "paths": {
+      "@app/*": ["./src/*",],
+    },
+  },
+}"#,
+        )
+        .unwrap();
+        let doc = read_tsconfig_doc(&valid_jsonc).expect("valid JSONC should parse");
+        assert!(matches!(doc.compiler_options.paths, InheritedOption::Set(_)));
+
+        // 3. Invalid JSONC -> Parse error with exact line and column
+        let broken = dir.join("tsconfig.broken.json");
+        fs::write(
+            &broken,
+            "{\n  // comment\n  \"compilerOptions\": {\n    \"paths\": { broken }\n  }\n}\n",
+        )
+        .unwrap();
+        let parse_err = read_tsconfig_doc(&broken).err().unwrap();
+        assert_eq!(parse_err.path, broken);
+        match parse_err.kind {
+            TsConfigErrorKind::Parse {
+                ref message,
+                line,
+                column,
+            } => {
+                assert_eq!(line, 4, "unexpected error line: {}", message);
+                assert!(column > 0, "expected positive column: {}", message);
+                assert!(message.contains("line 4"), "message: {}", message);
+            }
+            other => panic!("expected Parse error, got {:?}", other),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_tsconfig_fails_fast_while_auto_extends_and_references_deduplicate_diagnostics() {
+        let dir = make_temp_dir("tsconfig_fail_fast_and_diagnostics");
+        let broken_explicit = dir.join("tsconfig.bad.json");
+        fs::write(&broken_explicit, "{\n  \"compilerOptions\": {\n    \"paths\": [\n  }\n}\n")
+            .unwrap();
+
+        let fs_cache = Arc::new(FsCache::new());
+        let err = TsConfigResolver::try_with_fs_cache_and_cwd(
+            Some(broken_explicit.clone()),
+            true,
+            Arc::clone(&fs_cache),
+            Some(dir.clone()),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("tsconfig.bad.json"));
+        assert!(matches!(err.kind, TsConfigErrorKind::Parse { .. }));
+
+        // Valid explicit root with broken extends and broken references: succeeds and records deduplicated diagnostics
+        let broken_base = dir.join("tsconfig.base.json");
+        fs::write(&broken_base, "{ invalid_base }").unwrap();
+        let ref_dir = dir.join("packages/broken-ref");
+        fs::create_dir_all(&ref_dir).unwrap();
+        let broken_ref = ref_dir.join("tsconfig.json");
+        fs::write(&broken_ref, "{\n  \"compilerOptions\": {\n    \"baseUrl\": ,\n  }\n}\n")
+            .unwrap();
+        let root_ts = dir.join("tsconfig.root.json");
+        fs::write(
+            &root_ts,
+            r#"{
+  "extends": "./tsconfig.base.json",
+  "references": [
+    { "path": "./packages/broken-ref" },
+    { "path": "./packages/broken-ref/tsconfig.json" }
+  ]
+}"#,
+        )
+        .unwrap();
+
+        let resolver = TsConfigResolver::try_with_fs_cache_and_cwd(
+            Some(root_ts),
+            true,
+            Arc::new(FsCache::new()),
+            Some(dir.clone()),
+        )
+        .expect("broken extends/references should not abort valid explicit root");
+        let diags = resolver.diagnostics();
+        assert_eq!(diags.len(), 2, "expected 2 deduplicated diagnostics: {:?}", diags);
+
+        // Concurrent auto-discovery of the same broken nearest tsconfig produces exactly 1 diagnostic
+        let pkg_a = dir.join("packages/concurrent-bad/src/a");
+        let pkg_b = dir.join("packages/concurrent-bad/src/b");
+        fs::create_dir_all(&pkg_a).unwrap();
+        fs::create_dir_all(&pkg_b).unwrap();
+        fs::write(
+            dir.join("packages/concurrent-bad/tsconfig.json"),
+            "{\n  \"compilerOptions\": { bad }\n}\n",
+        )
+        .unwrap();
+
+        let auto_resolver = Arc::new(
+            TsConfigResolver::try_with_fs_cache_and_cwd(
+                None,
+                false,
+                Arc::new(FsCache::new()),
+                Some(dir.clone()),
+            )
+            .unwrap(),
+        );
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let r = Arc::clone(&auto_resolver);
+                let target = if i % 2 == 0 { pkg_a.clone() } else { pkg_b.clone() };
+                s.spawn(move || {
+                    assert!(r.resolve_project_arc(&target).is_none());
+                });
+            }
+        });
+        let auto_diags = auto_resolver.diagnostics();
+        assert_eq!(
+            auto_diags.len(),
+            1,
+            "concurrent discovery should deduplicate to 1 diagnostic: {:?}",
+            auto_diags
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

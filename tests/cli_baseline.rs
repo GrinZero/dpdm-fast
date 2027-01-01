@@ -697,3 +697,212 @@ export class Result extends make<TypeArg>()({ cause: Value }) implements Iface {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_explicit_tsconfig_missing_directory_and_malformed_exit_cleanly_with_code_1() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "dpdm_fast_tsconfig_cli_err_{}_{}",
+        std::process::id(),
+        id
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("subdir")).unwrap();
+    fs::write(dir.join("index.ts"), "export const x = 1;\n").unwrap();
+    fs::write(
+        dir.join("tsconfig.broken.json"),
+        "{\n  \"compilerOptions\": {\n    \"paths\": { broken }\n  }\n}\n",
+    )
+    .unwrap();
+
+    // 1. Missing --tsconfig path
+    let missing = run_dpdm(
+        &[
+            "index.ts",
+            "--tsconfig",
+            "does-not-exist.json",
+            "--no-tree",
+            "--no-circular",
+            "--no-warning",
+        ],
+        &dir,
+    );
+    assert_eq!(missing.status.code(), Some(1), "stderr: {}", String::from_utf8_lossy(&missing.stderr));
+    let missing_err = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        missing_err.contains("does-not-exist.json") && missing_err.contains("not a file"),
+        "unexpected stderr: {}",
+        missing_err
+    );
+
+    // 2. Directory --tsconfig path
+    let is_dir = run_dpdm(
+        &[
+            "index.ts",
+            "--tsconfig",
+            "subdir",
+            "--no-tree",
+            "--no-circular",
+            "--no-warning",
+        ],
+        &dir,
+    );
+    assert_eq!(is_dir.status.code(), Some(1), "stderr: {}", String::from_utf8_lossy(&is_dir.stderr));
+    let dir_err = String::from_utf8_lossy(&is_dir.stderr);
+    assert!(
+        dir_err.contains("subdir") && dir_err.contains("not a file"),
+        "unexpected stderr: {}",
+        dir_err
+    );
+
+    // 3. Syntax-invalid explicit --tsconfig
+    let malformed = run_dpdm(
+        &[
+            "index.ts",
+            "--tsconfig",
+            "tsconfig.broken.json",
+            "--no-tree",
+            "--no-circular",
+            "--no-warning",
+        ],
+        &dir,
+    );
+    assert_eq!(
+        malformed.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&malformed.stderr)
+    );
+    let malformed_err = String::from_utf8_lossy(&malformed.stderr);
+    assert!(
+        malformed_err.contains("tsconfig.broken.json")
+            && malformed_err.contains("line 3")
+            && malformed_err.contains("column"),
+        "expected path + line/column in stderr, got: {}",
+        malformed_err
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_auto_discovered_and_referenced_malformed_tsconfig_emit_deduplicated_warnings() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "dpdm_fast_tsconfig_cli_warn_{}_{}",
+        std::process::id(),
+        id
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("packages/app/src")).unwrap();
+    fs::create_dir_all(dir.join("packages/broken-ref")).unwrap();
+    fs::create_dir_all(dir.join("packages/unrelated-fixture")).unwrap();
+
+    // Unrelated broken tsconfig should never abort or appear when not touched
+    fs::write(
+        dir.join("packages/unrelated-fixture/tsconfig.json"),
+        "{ totally invalid json ",
+    )
+    .unwrap();
+
+    // Auto-discovered root tsconfig.json with broken JSONC syntax
+    fs::write(
+        dir.join("tsconfig.json"),
+        "{\n  \"compilerOptions\": {\n    \"baseUrl\": invalid_token\n  }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("packages/app/src/index.ts"),
+        "import './a';\nimport './b';\n",
+    )
+    .unwrap();
+    fs::write(dir.join("packages/app/src/a.ts"), "export const a = 1;\n").unwrap();
+    fs::write(dir.join("packages/app/src/b.ts"), "export const b = 2;\n").unwrap();
+
+    let auto_out = run_dpdm(
+        &[
+            "packages/app/src/index.ts",
+            "--no-tree",
+            "--no-circular",
+            "--no-progress",
+        ],
+        &dir,
+    );
+    assert!(
+        auto_out.status.success(),
+        "auto-discovered malformed tsconfig should not abort scan; stderr: {}",
+        String::from_utf8_lossy(&auto_out.stderr)
+    );
+    let auto_stdout = String::from_utf8_lossy(&auto_out.stdout);
+    assert!(
+        auto_stdout.contains("tsconfig \"tsconfig.json\"")
+            && auto_stdout.contains("line 3")
+            && auto_stdout.contains("column"),
+        "expected tsconfig warning with path and line/column, got:\n{}",
+        auto_stdout
+    );
+    assert_eq!(
+        auto_stdout.matches("tsconfig \"tsconfig.json\"").count(),
+        1,
+        "expected deduplicated single warning, got:\n{}",
+        auto_stdout
+    );
+    assert!(
+        !auto_stdout.contains("unrelated-fixture"),
+        "unrelated fixture should not be reported:\n{}",
+        auto_stdout
+    );
+
+    // Valid explicit tsconfig with a broken referenced tsconfig
+    fs::write(
+        dir.join("tsconfig.valid.json"),
+        r#"{
+  "files": [],
+  "references": [
+    { "path": "./packages/broken-ref" },
+    { "path": "./packages/broken-ref/tsconfig.json" }
+  ]
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("packages/broken-ref/tsconfig.json"),
+        "{\n  \"compilerOptions\": { bad }\n}\n",
+    )
+    .unwrap();
+
+    let ref_out = run_dpdm(
+        &[
+            "packages/app/src/index.ts",
+            "--tsconfig",
+            "tsconfig.valid.json",
+            "--no-tree",
+            "--no-circular",
+            "--no-progress",
+        ],
+        &dir,
+    );
+    assert!(
+        ref_out.status.success(),
+        "broken referenced tsconfig should not abort scan; stderr: {}",
+        String::from_utf8_lossy(&ref_out.stderr)
+    );
+    let ref_stdout = String::from_utf8_lossy(&ref_out.stdout);
+    assert!(
+        ref_stdout.contains("tsconfig \"packages/broken-ref/tsconfig.json\"")
+            && ref_stdout.contains("line 2")
+            && ref_stdout.contains("column"),
+        "expected referenced tsconfig warning, got:\n{}",
+        ref_stdout
+    );
+    assert_eq!(
+        ref_stdout
+            .matches("tsconfig \"packages/broken-ref/tsconfig.json\"")
+            .count(),
+        1,
+        "expected deduplicated referenced tsconfig warning, got:\n{}",
+        ref_stdout
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

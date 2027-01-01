@@ -47,6 +47,7 @@ pub fn try_normalize_options(options: Option<ParseOptions>) -> Result<ParseOptio
         include: Regex::new(".*").unwrap(),
         exclude: Regex::new("node_modules").unwrap(),
         tsconfig: None,
+        tsconfig_is_explicit: None,
         transform: false,
         skip_dynamic_imports: false,
         progress: None,
@@ -70,6 +71,7 @@ pub fn try_normalize_options(options: Option<ParseOptions>) -> Result<ParseOptio
             new_options.js = normalize_ext_list(&opts.js);
         }
         new_options.tsconfig = opts.tsconfig;
+        new_options.tsconfig_is_explicit = opts.tsconfig_is_explicit;
         new_options.transform = opts.transform;
         new_options.skip_dynamic_imports = opts.skip_dynamic_imports;
         new_options.progress = opts.progress;
@@ -109,26 +111,39 @@ pub fn try_normalize_options(options: Option<ParseOptions>) -> Result<ParseOptio
     new_options.context = ctx_canonical.to_string_lossy().into_owned();
 
     // Resolve tsconfig:
-    // - If omitted: use context/tsconfig.json if it exists; otherwise leave None so
-    //   TsConfigResolver discovers the nearest package tsconfig per source file.
-    // - If provided: resolve relative to cwd and verify it is a file.
+    // - If omitted: use context/tsconfig.json if it exists (marked as auto-discovered);
+    //   otherwise leave None so TsConfigResolver discovers the nearest package tsconfig per source file.
+    // - If provided explicitly: resolve relative to cwd and verify it is a file.
     if new_options.tsconfig.is_none() {
         let default_tsconfig = ctx_canonical.join("tsconfig.json");
         if default_tsconfig.is_file() {
             new_options.tsconfig = Some(default_tsconfig.to_string_lossy().into_owned());
         }
+        new_options.tsconfig_is_explicit = Some(false);
     } else {
+        let is_explicit = new_options.tsconfig_is_explicit.unwrap_or(true);
         let raw_ts = new_options.tsconfig.as_ref().unwrap();
         let ts_path = if Path::new(raw_ts).is_absolute() {
             PathBuf::from(raw_ts)
         } else {
             cwd_canonical.join(raw_ts)
         };
-        if !ts_path.is_file() {
-            return Err(format!("specified tsconfig \"{}\" is not a file", raw_ts));
+        if is_explicit {
+            if !ts_path.is_file() {
+                return Err(format!("specified tsconfig \"{}\" is not a file", raw_ts));
+            }
+            let ts_resolved = crate::utils::path::canonicalize_parent_preserve_leaf(&ts_path);
+            new_options.tsconfig = Some(ts_resolved.to_string_lossy().into_owned());
+            new_options.tsconfig_is_explicit = Some(true);
+        } else {
+            if ts_path.is_file() {
+                let ts_resolved = crate::utils::path::canonicalize_parent_preserve_leaf(&ts_path);
+                new_options.tsconfig = Some(ts_resolved.to_string_lossy().into_owned());
+            } else {
+                new_options.tsconfig = None;
+            }
+            new_options.tsconfig_is_explicit = Some(false);
         }
-        let ts_resolved = crate::utils::path::canonicalize_parent_preserve_leaf(&ts_path);
-        new_options.tsconfig = Some(ts_resolved.to_string_lossy().into_owned());
     }
 
     Ok(new_options)

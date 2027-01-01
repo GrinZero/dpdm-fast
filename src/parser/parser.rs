@@ -7,7 +7,7 @@ use crate::utils::options::try_normalize_options;
 use crate::utils::path::{join_paths, normalize_slashes};
 use crate::utils::resolver::{DirResolveCtx, FastResolver};
 use crate::utils::shorten::shorten_path;
-use crate::utils::tsconfig::TsConfigResolver;
+use crate::utils::tsconfig::{TsConfigDiagnostic, TsConfigResolver};
 use dashmap::DashMap;
 use glob::glob;
 use memchr::memmem;
@@ -27,6 +27,7 @@ pub struct ParseResult {
     pub symbol_tree: SymbolTree,
     pub entries: Vec<String>,
     pub fs_cache: Arc<FsCache>,
+    pub tsconfig_diagnostics: Vec<TsConfigDiagnostic>,
 }
 
 enum FastMatcher {
@@ -628,11 +629,16 @@ pub fn try_parse_dependency_tree_sync(
     let cwd_path = PathBuf::from(&options.cwd);
 
     let fs_cache = Arc::new(FsCache::new());
-    let tsconfig_resolver = Arc::new(TsConfigResolver::with_fs_cache_and_cwd(
-        options.tsconfig.as_ref().map(PathBuf::from),
-        Arc::clone(&fs_cache),
-        Some(cwd_path.clone()),
-    ));
+    let tsconfig_is_explicit = options.tsconfig_is_explicit.unwrap_or(false);
+    let tsconfig_resolver = Arc::new(
+        TsConfigResolver::try_with_fs_cache_and_cwd(
+            options.tsconfig.as_ref().map(PathBuf::from),
+            tsconfig_is_explicit,
+            Arc::clone(&fs_cache),
+            Some(cwd_path.clone()),
+        )
+        .map_err(|e| e.to_string())?,
+    );
     let resolver = FastResolver::new(Arc::clone(&fs_cache), Some(Arc::clone(&tsconfig_resolver)));
 
     let include_matcher = FastMatcher::from_regex(&options.include);
@@ -749,11 +755,14 @@ pub fn try_parse_dependency_tree_sync(
         );
     }
 
+    let tsconfig_diagnostics = tsconfig_resolver.diagnostics();
+
     Ok(ParseResult {
         tree: deps_tree,
         symbol_tree,
         entries: resolved_entries,
         fs_cache,
+        tsconfig_diagnostics,
     })
 }
 
