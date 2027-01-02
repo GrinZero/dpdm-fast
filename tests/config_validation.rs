@@ -211,6 +211,42 @@ fn cli_boolean_overrides_can_disable_symbol_and_group_by_package_from_config() {
 }
 
 #[test]
+fn non_json_dynamic_config_values_fail_fast() {
+    let dir = temp_dir("non_json_dynamic_values");
+    write_file(&dir, "src/index.ts", "export const x = 1;\n");
+
+    write_file(
+        &dir,
+        "function.config.cjs",
+        r#"module.exports = { files: ['src/index.ts'], tree: () => true };"#,
+    );
+    let out_function = run_dpdm(&["--config", "function.config.cjs", "--no-progress"], &dir);
+    assert_eq!(out_function.status.code(), Some(1));
+    let stderr_function = String::from_utf8_lossy(&out_function.stderr);
+    assert!(
+        stderr_function.contains("config.tree") && stderr_function.contains("function"),
+        "expected function type error, got: {}",
+        stderr_function
+    );
+
+    write_file(
+        &dir,
+        "nan.config.cjs",
+        r#"module.exports = { files: ['src/index.ts'], progress: NaN };"#,
+    );
+    let out_nan = run_dpdm(&["--config", "nan.config.cjs", "--no-progress"], &dir);
+    assert_eq!(out_nan.status.code(), Some(1));
+    let stderr_nan = String::from_utf8_lossy(&out_nan.stderr);
+    assert!(
+        stderr_nan.contains("config.progress") && stderr_nan.contains("non-finite"),
+        "expected non-finite number error, got: {}",
+        stderr_nan
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn invalid_skip_imports_regex_fails_fast_instead_of_disabling_all_rules() {
     let dir = temp_dir("invalid_skip_imports");
     write_file(&dir, "src/a.ts", "import './b';\n");

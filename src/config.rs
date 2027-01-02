@@ -752,9 +752,35 @@ function serializeRegExp(re) {
   return inline ? `(?${inline})${re.source}` : re.source;
 }
 
+function configTypeError(message) {
+  const err = new TypeError(message);
+  err.dpdmConfigError = true;
+  return err;
+}
+
+function assertJsonSerializableValue(value, path) {
+  const type = typeof value;
+  if (type === 'function' || type === 'symbol' || type === 'bigint') {
+    throw configTypeError(`Invalid config value at ${path}: ${type} values are not supported`);
+  }
+  if (type === 'number' && !Number.isFinite(value)) {
+    throw configTypeError(`Invalid config value at ${path}: non-finite numbers are not supported`);
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      assertJsonSerializableValue(value[i], `${path}[${i}]`);
+    }
+  } else if (value && type === 'object' && !(value instanceof RegExp)) {
+    for (const [key, item] of Object.entries(value)) {
+      assertJsonSerializableValue(item, `${path}.${key}`);
+    }
+  }
+}
+
 function serializeConfig(cfg) {
   const out = {};
   for (const [k, v] of Object.entries(cfg)) {
+    assertJsonSerializableValue(v, `config.${k}`);
     if (v instanceof RegExp) {
       out[k] = serializeRegExp(v);
     } else if (Array.isArray(v)) {
@@ -1077,6 +1103,51 @@ export default {
             node_err.contains("Unsupported regexp flag"),
             "expected unsupported flag error from Node path, got: {}",
             node_err
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_non_json_values_in_node_fallback() {
+        let dir = std::env::temp_dir().join(format!("dpdm_cfg_nonjson_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(
+            dir.join("function.config.cjs"),
+            r#"module.exports = { files: ['src/index.ts'], tree: () => true };"#,
+        )
+        .unwrap();
+        let function_err = load_config(&dir, Some("function.config.cjs")).unwrap_err();
+        assert!(
+            function_err.contains("config.tree") && function_err.contains("function"),
+            "expected function type error, got: {}",
+            function_err
+        );
+
+        fs::write(
+            dir.join("nan.config.cjs"),
+            r#"module.exports = { files: ['src/index.ts'], progress: NaN };"#,
+        )
+        .unwrap();
+        let nan_err = load_config(&dir, Some("nan.config.cjs")).unwrap_err();
+        assert!(
+            nan_err.contains("config.progress") && nan_err.contains("non-finite"),
+            "expected non-finite number error, got: {}",
+            nan_err
+        );
+
+        fs::write(
+            dir.join("unknown-function.config.cjs"),
+            r#"module.exports = { files: ['src/index.ts'], exitcode: () => 'circular:1' };"#,
+        )
+        .unwrap();
+        let unknown_err = load_config(&dir, Some("unknown-function.config.cjs")).unwrap_err();
+        assert!(
+            unknown_err.contains("config.exitcode") && unknown_err.contains("function"),
+            "expected unknown function-valued field to fail, got: {}",
+            unknown_err
         );
 
         let _ = fs::remove_dir_all(&dir);

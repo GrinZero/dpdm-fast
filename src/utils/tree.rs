@@ -30,6 +30,10 @@ where
     }
 }
 
+pub(crate) fn skipped_import_pair_pattern(issuer: &str, dep: &str) -> String {
+    format!("(?:{}):(?:{})", issuer, dep)
+}
+
 pub fn create_skipped_imports_regex(
     skip_imports: &[SkippedImport],
 ) -> Result<Option<Regex>, String> {
@@ -50,7 +54,7 @@ pub fn create_skipped_imports_regex(
                 issuer, dep, dep, e
             )
         })?;
-        let pair = format!("{}:{}", issuer, dep);
+        let pair = skipped_import_pair_pattern(issuer, dep);
         Regex::new(&format!("^(?:{})$", pair)).map_err(|e| {
             format!(
                 "Invalid skipImports regexp in rule \"{}:{}\": {}",
@@ -1079,6 +1083,17 @@ mod tests {
         assert!(valid.is_match("src/a.ts:src/b.ts"));
         assert!(valid.is_match("src/c.ts:src/d.ts"));
         assert!(!valid.is_match("src/a.ts:src/c.ts"));
+
+        let alternation = create_skipped_imports_regex(&[(
+            "src/a\\.ts|src/aa\\.ts".to_string(),
+            "src/b\\.ts|src/bb\\.ts".to_string(),
+        )])
+        .unwrap()
+        .expect("alternation rule should compile");
+        assert!(alternation.is_match("src/a.ts:src/b.ts"));
+        assert!(alternation.is_match("src/aa.ts:src/bb.ts"));
+        assert!(!alternation.is_match("src/a.ts"));
+        assert!(!alternation.is_match("src/bb.ts"));
 
         let bad_dep = create_skipped_imports_regex(&[
             ("src/a.ts".to_string(), "src/b.ts".to_string()),

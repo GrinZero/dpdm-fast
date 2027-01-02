@@ -16,8 +16,8 @@ use crate::utils::shorten::shorten_path;
 use crate::utils::tree::{
     canonical_tree_keys, create_skipped_imports_regex, group_circulars_by_package_cached,
     group_dependency_tree_by_package_cached, group_entries_by_package_cached, parse_warnings,
-    try_parse_circular_with_entries, unique_circulars, PackageNameCache, SkippedImport,
-    WarningOptions,
+    skipped_import_pair_pattern, try_parse_circular_with_entries, unique_circulars,
+    PackageNameCache, SkippedImport, WarningOptions,
 };
 use regex::Regex;
 use std::collections::HashSet;
@@ -454,7 +454,10 @@ fn parse_skip_imports(raw: &[String], context: &str) -> Result<Vec<SkippedImport
                     item, dependency, e
                 )
             })?;
-            let pair_pattern = format!("^(?:{}:{})$", issuer, dependency);
+            let pair_pattern = format!(
+                "^(?:{})$",
+                skipped_import_pair_pattern(&issuer, &dependency)
+            );
             Regex::new(&pair_pattern).map_err(|e| {
                 format!(
                     "Invalid skipImports regexp in rule \"{}\": {}",
