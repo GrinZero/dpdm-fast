@@ -1,6 +1,9 @@
 use dpdm::config::{find_config_file, load_config};
 use dpdm::parser::consts::DependencyKind;
-use dpdm::parser::parser::{glob_files, try_parse_dependency_tree_sync};
+use dpdm::parser::parser::{
+    glob_files, try_glob_files, try_glob_files_with_options, try_parse_dependency_tree_sync,
+    GlobError, GlobOptions, MAX_BRACE_EXPANSIONS,
+};
 use dpdm::parser::types::{Dependency, DependencyTree, ParseOptions, ProgressCallback};
 use dpdm::utils::fs_cache::FsCache;
 use dpdm::utils::options::try_normalize_options;
@@ -525,5 +528,121 @@ fn programmatic_explicit_vs_auto_discovered_malformed_tsconfig() {
         .expect("directory tsconfig must fail fast");
     assert!(dir_err.contains("not a file"), "unexpected err: {}", dir_err);
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn programmatic_try_glob_files_errors_options_and_compat() {
+    let dir = std::env::temp_dir().join(format!(
+        "dpdm_rust_try_glob_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src/nested")).unwrap();
+    fs::write(dir.join("src/index.ts"), "export const x = 1;\n").unwrap();
+    fs::write(dir.join("src/nested/child.ts"), "export const y = 2;\n").unwrap();
+
+    // Invalid glob syntax returns GlobError::InvalidPattern
+    let invalid = try_glob_files("src/[bad", &dir).unwrap_err();
+    assert!(matches!(invalid, GlobError::InvalidPattern { .. }));
+    assert!(invalid.to_string().contains("src/[bad"));
+    // Backwards-compatible glob_files still returns empty vec
+    assert!(glob_files("src/[bad", &dir).is_empty());
+
+    // Brace expansion exceeding 1024 returns GlobError::BraceExpansionLimit
+    let overflow_pat = "{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}.ts";
+    let overflow = try_glob_files(overflow_pat, &dir).unwrap_err();
+    assert!(matches!(
+        overflow,
+        GlobError::BraceExpansionLimit {
+            limit: MAX_BRACE_EXPANSIONS,
+            ..
+        }
+    ));
+    assert!(overflow.to_string().contains("1024"));
+    assert!(glob_files(overflow_pat, &dir).is_empty());
+
+    // Default mode keeps extensionless literal entry paths (e.g. `src/index`)
+    let default_lit = try_glob_files("src/index", &dir).unwrap();
+    assert_eq!(default_lit.paths.len(), 1);
+    assert!(default_lit.paths[0].ends_with("src/index"));
+
+    // Strict files_only mode filters out non-existent literals and directories
+    let strict_lit = try_glob_files_with_options(
+        "src/index",
+        &dir,
+        GlobOptions { files_only: true },
+    )
+    .unwrap();
+    assert!(strict_lit.paths.is_empty());
+
+    let strict_glob = try_glob_files_with_options(
+        "src/*",
+        &dir,
+        GlobOptions { files_only: true },
+    )
+    .unwrap();
+    assert_eq!(strict_glob.paths.len(), 1);
+    assert!(strict_glob.paths[0].ends_with("index.ts"));
+
+    // Mixed valid + invalid entry globs fail fast in try_parse_dependency_tree_sync
+    let opts = ParseOptions {
+        cwd: dir.to_string_lossy().into_owned(),
+        ..ParseOptions::default()
+    };
+    let parse_err = try_parse_dependency_tree_sync(
+        &["src/index.ts".into(), "src/[bad".into()],
+        &opts,
+    )
+    .err()
+    .expect("mixed valid + invalid glob must return Err");
+    assert!(parse_err.contains("src/[bad"), "got: {}", parse_err);
+
+    // Extensionless entry `src/index` continues to resolve cleanly
+    let ok_res = try_parse_dependency_tree_sync(&["src/index".into()], &opts)
+        .expect("extensionless entry should resolve");
+    assert!(ok_res.tree.contains_key("src/index.ts"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn programmatic_try_glob_files_collects_traversal_diagnostics() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Skip if running as root (chmod 0o000 is still readable by root)
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "dpdm_rust_glob_traversal_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src/secret")).unwrap();
+    fs::write(dir.join("src/index.ts"), "export const ok = 1;\n").unwrap();
+    fs::write(dir.join("src/secret/hidden.ts"), "export const hidden = 2;\n").unwrap();
+
+    fs::set_permissions(dir.join("src/secret"), fs::Permissions::from_mode(0o000)).unwrap();
+
+    let out = try_glob_files("src/**/*.ts", &dir).unwrap();
+    assert!(out.paths.iter().any(|p| p.ends_with("index.ts")));
+    assert!(
+        !out.diagnostics.is_empty(),
+        "expected traversal diagnostic for unreadable directory"
+    );
+    assert!(matches!(out.diagnostics[0], GlobError::Traversal { .. }));
+
+    let opts = ParseOptions {
+        cwd: dir.to_string_lossy().into_owned(),
+        ..ParseOptions::default()
+    };
+    let parse_res = try_parse_dependency_tree_sync(&["src/**/*.ts".into()], &opts).unwrap();
+    assert!(!parse_res.glob_diagnostics.is_empty());
+
+    // Restore permissions before cleanup
+    let _ = fs::set_permissions(dir.join("src/secret"), fs::Permissions::from_mode(0o755));
     let _ = fs::remove_dir_all(&dir);
 }

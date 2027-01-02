@@ -15,6 +15,7 @@ use parking_lot::{Condvar, Mutex};
 use regex::Regex;
 use rustc_hash::FxBuildHasher;
 use std::collections::HashMap;
+use std::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -22,12 +23,90 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+pub const MAX_BRACE_EXPANSIONS: usize = 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GlobError {
+    InvalidPattern {
+        pattern: String,
+        message: String,
+    },
+    BraceExpansionLimit {
+        pattern: String,
+        limit: usize,
+    },
+    Traversal {
+        path: PathBuf,
+        message: String,
+    },
+}
+
+impl GlobError {
+    pub fn format_warning(&self, context: &str) -> String {
+        match self {
+            GlobError::InvalidPattern { pattern, message } => {
+                format!("glob \"{}\": invalid pattern ({})", pattern, message)
+            }
+            GlobError::BraceExpansionLimit { pattern, limit } => {
+                format!(
+                    "glob \"{}\": brace expansion exceeded limit of {}",
+                    pattern, limit
+                )
+            }
+            GlobError::Traversal { path, message } => {
+                let display_path = shorten_path(&path.to_string_lossy(), context);
+                format!("glob \"{}\": failed to read ({})", display_path, message)
+            }
+        }
+    }
+}
+
+impl fmt::Display for GlobError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GlobError::InvalidPattern { pattern, message } => write!(
+                f,
+                "Invalid glob pattern \"{}\": {}. Check for unclosed brackets '[' or escape literal glob characters.",
+                pattern, message
+            ),
+            GlobError::BraceExpansionLimit { pattern, limit } => write!(
+                f,
+                "Glob pattern \"{}\" exceeds the maximum brace expansion limit of {}. Simplify or split the brace groups into separate patterns.",
+                pattern, limit
+            ),
+            GlobError::Traversal { path, message } => write!(
+                f,
+                "Failed to read path \"{}\" while expanding glob: {}",
+                path.display(),
+                message
+            ),
+        }
+    }
+}
+
+impl std::error::Error for GlobError {}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GlobOptions {
+    /// When `true`, only existing files are returned (directories and non-existent literal paths
+    /// are filtered out). When `false`, non-glob literal paths such as `src/index` are kept so
+    /// downstream extension resolution continues to work.
+    pub files_only: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GlobOutput {
+    pub paths: Vec<PathBuf>,
+    pub diagnostics: Vec<GlobError>,
+}
+
 pub struct ParseResult {
     pub tree: DependencyTree,
     pub symbol_tree: SymbolTree,
     pub entries: Vec<String>,
     pub fs_cache: Arc<FsCache>,
     pub tsconfig_diagnostics: Vec<TsConfigDiagnostic>,
+    pub glob_diagnostics: Vec<GlobError>,
 }
 
 enum FastMatcher {
@@ -95,39 +174,100 @@ fn brace_alternatives(pattern: &str) -> Option<impl Iterator<Item = String> + '_
     Some(choices.split(',').map(move |choice| format!("{prefix}{choice}{suffix}")))
 }
 
-pub fn glob_files(pattern: &str, cwd: &Path) -> Vec<PathBuf> {
-    if let Some(alternatives) = brace_alternatives(pattern) {
-        let mut pending: Vec<_> = alternatives.take(1025).collect();
-        let mut expanded = Vec::new();
-        while let Some(next) = pending.pop() {
-            if let Some(more) = brace_alternatives(&next).map(|it| it.take(1025).collect::<Vec<_>>()) {
-                pending.extend(more);
-            } else {
-                expanded.push(next);
-            }
-            if pending.len() + expanded.len() > 1024 {
-                // Avoid exponential expansion of many successive groups.
-                return Vec::new();
+pub(crate) fn expand_brace_patterns(pattern: &str) -> Result<Option<Vec<String>>, GlobError> {
+    let Some(alternatives) = brace_alternatives(pattern) else {
+        return Ok(None);
+    };
+    let mut pending: Vec<_> = alternatives.take(MAX_BRACE_EXPANSIONS + 1).collect();
+    if pending.len() > MAX_BRACE_EXPANSIONS {
+        return Err(GlobError::BraceExpansionLimit {
+            pattern: pattern.to_string(),
+            limit: MAX_BRACE_EXPANSIONS,
+        });
+    }
+    let mut expanded = Vec::new();
+    while let Some(next) = pending.pop() {
+        let mut has_more = false;
+        if let Some(more) = brace_alternatives(&next) {
+            has_more = true;
+            for item in more.take(MAX_BRACE_EXPANSIONS + 1) {
+                pending.push(item);
+                if pending.len() + expanded.len() > MAX_BRACE_EXPANSIONS {
+                    return Err(GlobError::BraceExpansionLimit {
+                        pattern: pattern.to_string(),
+                        limit: MAX_BRACE_EXPANSIONS,
+                    });
+                }
             }
         }
-        let mut paths: Vec<_> = expanded.into_iter()
-            .flat_map(|p| glob_files_single(&p, cwd))
-            .filter(|p| p.exists())
-            .collect();
+        if !has_more {
+            expanded.push(next);
+        }
+    }
+    Ok(Some(expanded))
+}
+
+pub fn try_glob_files(pattern: &str, cwd: &Path) -> Result<GlobOutput, GlobError> {
+    try_glob_files_with_options(pattern, cwd, GlobOptions::default())
+}
+
+pub fn try_glob_files_with_options(
+    pattern: &str,
+    cwd: &Path,
+    options: GlobOptions,
+) -> Result<GlobOutput, GlobError> {
+    if let Some(expanded) = expand_brace_patterns(pattern)? {
+        let mut paths = Vec::new();
+        let mut diagnostics = Vec::new();
+        for p in expanded {
+            let sub = try_glob_files_single(&p, pattern, cwd, options)?;
+            diagnostics.extend(sub.diagnostics);
+            for path in sub.paths {
+                let keep = if options.files_only {
+                    path.is_file()
+                } else {
+                    path.exists()
+                };
+                if keep {
+                    paths.push(path);
+                }
+            }
+        }
         paths.sort();
         paths.dedup();
         if !paths.is_empty() {
-            return paths;
+            return Ok(GlobOutput { paths, diagnostics });
         }
-        return glob_files_single(pattern, cwd)
+        let literal = try_glob_files_single(pattern, pattern, cwd, options)?;
+        diagnostics.extend(literal.diagnostics);
+        let paths: Vec<PathBuf> = literal
+            .paths
             .into_iter()
-            .filter(|p| p.exists())
+            .filter(|p| {
+                if options.files_only {
+                    p.is_file()
+                } else {
+                    p.exists()
+                }
+            })
             .collect();
+        return Ok(GlobOutput { paths, diagnostics });
     }
-    glob_files_single(pattern, cwd)
+    try_glob_files_single(pattern, pattern, cwd, options)
 }
 
-fn glob_files_single(pattern: &str, cwd: &Path) -> Vec<PathBuf> {
+pub fn glob_files(pattern: &str, cwd: &Path) -> Vec<PathBuf> {
+    try_glob_files(pattern, cwd)
+        .map(|out| out.paths)
+        .unwrap_or_default()
+}
+
+pub(crate) fn try_glob_files_single(
+    pattern: &str,
+    original_pattern: &str,
+    cwd: &Path,
+    options: GlobOptions,
+) -> Result<GlobOutput, GlobError> {
     let normalized = normalize_slashes(pattern);
     let has_glob_meta =
         normalized.contains('*') || normalized.contains('?') || normalized.contains('[');
@@ -138,7 +278,13 @@ fn glob_files_single(pattern: &str, cwd: &Path) -> Vec<PathBuf> {
         } else {
             join_paths(&[cwd, Path::new(&normalized)])
         };
-        return vec![direct];
+        if options.files_only && !direct.is_file() {
+            return Ok(GlobOutput::default());
+        }
+        return Ok(GlobOutput {
+            paths: vec![direct],
+            diagnostics: Vec::new(),
+        });
     }
 
     let full_pattern = if Path::new(&normalized).is_absolute() {
@@ -148,10 +294,28 @@ fn glob_files_single(pattern: &str, cwd: &Path) -> Vec<PathBuf> {
         normalize_slashes(&joined.to_string_lossy())
     };
 
-    let mut matches: Vec<PathBuf> = match glob(&full_pattern) {
-        Ok(paths) => paths.filter_map(Result::ok).collect(),
-        Err(_) => Vec::new(),
-    };
+    let entries = glob(&full_pattern).map_err(|err| GlobError::InvalidPattern {
+        pattern: original_pattern.to_string(),
+        message: err.to_string(),
+    })?;
+
+    let mut matches: Vec<PathBuf> = Vec::new();
+    let mut diagnostics: Vec<GlobError> = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(path) => {
+                if !options.files_only || path.is_file() {
+                    matches.push(path);
+                }
+            }
+            Err(err) => {
+                diagnostics.push(GlobError::Traversal {
+                    path: err.path().to_path_buf(),
+                    message: err.error().to_string(),
+                });
+            }
+        }
+    }
 
     if matches.is_empty() {
         let direct = if Path::new(&normalized).is_absolute() {
@@ -159,13 +323,21 @@ fn glob_files_single(pattern: &str, cwd: &Path) -> Vec<PathBuf> {
         } else {
             join_paths(&[cwd, Path::new(&normalized)])
         };
-        if direct.exists() {
+        let keep = if options.files_only {
+            direct.is_file()
+        } else {
+            direct.exists()
+        };
+        if keep {
             matches.push(direct);
         }
     }
 
     matches.sort();
-    matches
+    Ok(GlobOutput {
+        paths: matches,
+        diagnostics,
+    })
 }
 
 #[inline]
@@ -668,9 +840,12 @@ pub fn try_parse_dependency_tree_sync(
     let t_setup = t_total.elapsed();
 
     let mut resolved_entries: Vec<String> = Vec::new();
+    let mut glob_diagnostics: Vec<GlobError> = Vec::new();
     let cwd_dir_ctx = ctx.resolver.get_dir_ctx(&cwd_path);
     for entry in entries {
-        for matched_path in glob_files(entry, &cwd_path) {
+        let glob_output = try_glob_files(entry, &cwd_path).map_err(|e| e.to_string())?;
+        glob_diagnostics.extend(glob_output.diagnostics);
+        for matched_path in glob_output.paths {
             let full_name = matched_path.to_string_lossy();
             let resolved =
                 ctx.resolver
@@ -765,6 +940,7 @@ pub fn try_parse_dependency_tree_sync(
         entries: resolved_entries,
         fs_cache,
         tsconfig_diagnostics,
+        glob_diagnostics,
     })
 }
 
