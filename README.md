@@ -244,6 +244,8 @@ Options:
           Do not print warning to stdout
   -S, --symbol
           Enable symbol-level dependency analysis (dpdm-fast extension)
+      --no-symbol
+          Disable symbol-level dependency analysis
       --tsconfig <TSCONFIG>
           The tsconfig path, which is used for resolve path alias
   -T, --transform
@@ -268,6 +270,8 @@ Options:
           Ignore skip warnings whose skipped file matches any specified regexp
       --group-by-package
           Print dependencies and circulars grouped by nearest package.json
+      --no-group-by-package
+          Do not group dependencies and circulars by nearest package.json
       --enable-comments
           Honor `@dpdm-ignore` comments to ignore dependencies
       --no-enable-comments

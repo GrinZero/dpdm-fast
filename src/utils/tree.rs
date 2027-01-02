@@ -30,33 +30,56 @@ where
     }
 }
 
-fn create_skipped_imports_regex(skip_imports: &[SkippedImport]) -> Option<Regex> {
-    if skip_imports.is_empty() {
-        return None;
-    }
-    let pattern = format!(
-        "^(?:{})$",
-        skip_imports
-            .iter()
-            .map(|(issuer, dep)| format!("{}:{}", issuer, dep))
-            .collect::<Vec<_>>()
-            .join("|")
-    );
-    Regex::new(&pattern).ok()
+pub(crate) fn skipped_import_pair_pattern(issuer: &str, dep: &str) -> String {
+    format!("(?:{}):(?:{})", issuer, dep)
 }
 
-fn parse_circular_indexed(
+pub fn create_skipped_imports_regex(
+    skip_imports: &[SkippedImport],
+) -> Result<Option<Regex>, String> {
+    if skip_imports.is_empty() {
+        return Ok(None);
+    }
+    let mut parts = Vec::with_capacity(skip_imports.len());
+    for (issuer, dep) in skip_imports {
+        Regex::new(issuer).map_err(|e| {
+            format!(
+                "Invalid skipImports regexp in rule \"{}:{}\" (issuer \"{}\"): {}",
+                issuer, dep, issuer, e
+            )
+        })?;
+        Regex::new(dep).map_err(|e| {
+            format!(
+                "Invalid skipImports regexp in rule \"{}:{}\" (dependency \"{}\"): {}",
+                issuer, dep, dep, e
+            )
+        })?;
+        let pair = skipped_import_pair_pattern(issuer, dep);
+        Regex::new(&format!("^(?:{})$", pair)).map_err(|e| {
+            format!(
+                "Invalid skipImports regexp in rule \"{}:{}\": {}",
+                issuer, dep, e
+            )
+        })?;
+        parts.push(pair);
+    }
+    let pattern = format!("^(?:{})$", parts.join("|"));
+    Regex::new(&pattern)
+        .map(Some)
+        .map_err(|e| format!("Invalid combined skipImports regexp: {}", e))
+}
+
+fn try_parse_circular_indexed(
     keys: &[&str],
     nodes: &[Option<&[Dependency]>],
     skip_dynamic_imports: bool,
     skip_imports: &[SkippedImport],
-) -> Vec<Vec<String>> {
+) -> Result<Vec<Vec<String>>, String> {
+    let skipped_regex = create_skipped_imports_regex(skip_imports)?;
     let n = keys.len();
     if n == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-
-    let skipped_regex = create_skipped_imports_regex(skip_imports);
 
     let mut key_to_idx: FxHashMap<&str, usize> =
         FxHashMap::with_capacity_and_hasher(n, Default::default());
@@ -159,7 +182,7 @@ fn parse_circular_indexed(
         }
     }
 
-    circulars
+    Ok(circulars)
 }
 
 /// Computes a deterministic, entry-rooted key order for a `DependencyTree`:
@@ -238,14 +261,15 @@ pub fn canonical_tree_keys<'a>(tree: &'a DependencyTree, entries: &[String]) -> 
 /// Zero-clone, dense integer-indexed DFS circular dependency detector preserving caller key order.
 /// Produces exact identical cycles, count, rotation, and ordering as upstream `parseCircular`
 /// when given an identical ordered `DependencyTree`.
-pub fn parse_circular_ordered(
+pub fn try_parse_circular_ordered(
     entries: &[(String, Option<Vec<Dependency>>)],
     skip_dynamic_imports: bool,
     skip_imports: &[SkippedImport],
-) -> Vec<Vec<String>> {
+) -> Result<Vec<Vec<String>>, String> {
     let n = entries.len();
     if n == 0 {
-        return Vec::new();
+        let _ = create_skipped_imports_regex(skip_imports)?;
+        return Ok(Vec::new());
     }
     let mut keys: Vec<&str> = Vec::with_capacity(n);
     let mut nodes: Vec<Option<&[Dependency]>> = Vec::with_capacity(n);
@@ -253,21 +277,31 @@ pub fn parse_circular_ordered(
         keys.push(k.as_str());
         nodes.push(deps.as_deref());
     }
-    parse_circular_indexed(&keys, &nodes, skip_dynamic_imports, skip_imports)
+    try_parse_circular_indexed(&keys, &nodes, skip_dynamic_imports, skip_imports)
+}
+
+pub fn parse_circular_ordered(
+    entries: &[(String, Option<Vec<Dependency>>)],
+    skip_dynamic_imports: bool,
+    skip_imports: &[SkippedImport],
+) -> Vec<Vec<String>> {
+    try_parse_circular_ordered(entries, skip_dynamic_imports, skip_imports)
+        .unwrap_or_else(|err| panic!("{}", err))
 }
 
 /// Zero-clone, dense integer-indexed DFS circular dependency detector rooted at `entries`.
 /// Uses [`canonical_tree_keys`] so single/explicit entry runs match upstream `dpdm`'s entry-rooted
 /// DFS while multi-file globs remain strictly deterministic across runs and filesystems.
-pub fn parse_circular_with_entries(
+pub fn try_parse_circular_with_entries(
     tree: &DependencyTree,
     entries: &[String],
     skip_dynamic_imports: bool,
     skip_imports: &[SkippedImport],
-) -> Vec<Vec<String>> {
+) -> Result<Vec<Vec<String>>, String> {
     let n = tree.len();
     if n == 0 {
-        return Vec::new();
+        let _ = create_skipped_imports_regex(skip_imports)?;
+        return Ok(Vec::new());
     }
 
     let keys = canonical_tree_keys(tree, entries);
@@ -275,7 +309,17 @@ pub fn parse_circular_with_entries(
     for &k in &keys {
         nodes.push(tree[k].as_ref().as_deref());
     }
-    parse_circular_indexed(&keys, &nodes, skip_dynamic_imports, skip_imports)
+    try_parse_circular_indexed(&keys, &nodes, skip_dynamic_imports, skip_imports)
+}
+
+pub fn parse_circular_with_entries(
+    tree: &DependencyTree,
+    entries: &[String],
+    skip_dynamic_imports: bool,
+    skip_imports: &[SkippedImport],
+) -> Vec<Vec<String>> {
+    try_parse_circular_with_entries(tree, entries, skip_dynamic_imports, skip_imports)
+        .unwrap_or_else(|err| panic!("{}", err))
 }
 
 /// Zero-clone, dense integer-indexed DFS circular dependency detector using sorted key order
@@ -1024,5 +1068,63 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_skipped_imports_regex_validates_each_rule_and_returns_errors() {
+        assert!(create_skipped_imports_regex(&[]).unwrap().is_none());
+
+        let valid = create_skipped_imports_regex(&[
+            ("src/a\\.ts".to_string(), "src/b\\.ts".to_string()),
+            ("src/c\\.ts".to_string(), ".*".to_string()),
+        ])
+        .unwrap()
+        .expect("should compile combined regex");
+        assert!(valid.is_match("src/a.ts:src/b.ts"));
+        assert!(valid.is_match("src/c.ts:src/d.ts"));
+        assert!(!valid.is_match("src/a.ts:src/c.ts"));
+
+        let alternation = create_skipped_imports_regex(&[(
+            "src/a\\.ts|src/aa\\.ts".to_string(),
+            "src/b\\.ts|src/bb\\.ts".to_string(),
+        )])
+        .unwrap()
+        .expect("alternation rule should compile");
+        assert!(alternation.is_match("src/a.ts:src/b.ts"));
+        assert!(alternation.is_match("src/aa.ts:src/bb.ts"));
+        assert!(!alternation.is_match("src/a.ts"));
+        assert!(!alternation.is_match("src/bb.ts"));
+
+        let bad_dep = create_skipped_imports_regex(&[
+            ("src/a.ts".to_string(), "src/b.ts".to_string()),
+            ("src/a.ts".to_string(), "[invalid".to_string()),
+        ])
+        .unwrap_err();
+        assert!(
+            bad_dep.contains("src/a.ts:[invalid"),
+            "error should include offending rule, got: {}",
+            bad_dep
+        );
+
+        let bad_issuer =
+            create_skipped_imports_regex(&[("(unclosed".to_string(), "src/b.ts".to_string())])
+                .unwrap_err();
+        assert!(
+            bad_issuer.contains("(unclosed:src/b.ts"),
+            "error should include offending rule, got: {}",
+            bad_issuer
+        );
+
+        let tree = make_tree(vec![
+            ("a", Some(vec![dep_factory("b", "a")])),
+            ("b", Some(vec![dep_factory("a", "b")])),
+        ]);
+        assert!(try_parse_circular_with_entries(
+            &tree,
+            &["a".to_string()],
+            false,
+            &[("a".to_string(), "[invalid".to_string())],
+        )
+        .is_err());
     }
 }
