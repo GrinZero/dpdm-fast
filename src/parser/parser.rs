@@ -174,6 +174,39 @@ fn brace_alternatives(pattern: &str) -> Option<impl Iterator<Item = String> + '_
     Some(choices.split(',').map(move |choice| format!("{prefix}{choice}{suffix}")))
 }
 
+pub(crate) fn expand_brace_patterns(pattern: &str) -> Result<Option<Vec<String>>, GlobError> {
+    let Some(alternatives) = brace_alternatives(pattern) else {
+        return Ok(None);
+    };
+    let mut pending: Vec<_> = alternatives.take(MAX_BRACE_EXPANSIONS + 1).collect();
+    if pending.len() > MAX_BRACE_EXPANSIONS {
+        return Err(GlobError::BraceExpansionLimit {
+            pattern: pattern.to_string(),
+            limit: MAX_BRACE_EXPANSIONS,
+        });
+    }
+    let mut expanded = Vec::new();
+    while let Some(next) = pending.pop() {
+        let mut has_more = false;
+        if let Some(more) = brace_alternatives(&next) {
+            has_more = true;
+            for item in more.take(MAX_BRACE_EXPANSIONS + 1) {
+                pending.push(item);
+                if pending.len() + expanded.len() > MAX_BRACE_EXPANSIONS {
+                    return Err(GlobError::BraceExpansionLimit {
+                        pattern: pattern.to_string(),
+                        limit: MAX_BRACE_EXPANSIONS,
+                    });
+                }
+            }
+        }
+        if !has_more {
+            expanded.push(next);
+        }
+    }
+    Ok(Some(expanded))
+}
+
 pub fn try_glob_files(pattern: &str, cwd: &Path) -> Result<GlobOutput, GlobError> {
     try_glob_files_with_options(pattern, cwd, GlobOptions::default())
 }
@@ -183,33 +216,7 @@ pub fn try_glob_files_with_options(
     cwd: &Path,
     options: GlobOptions,
 ) -> Result<GlobOutput, GlobError> {
-    if let Some(alternatives) = brace_alternatives(pattern) {
-        let mut pending: Vec<_> = alternatives.take(MAX_BRACE_EXPANSIONS + 1).collect();
-        if pending.len() > MAX_BRACE_EXPANSIONS {
-            return Err(GlobError::BraceExpansionLimit {
-                pattern: pattern.to_string(),
-                limit: MAX_BRACE_EXPANSIONS,
-            });
-        }
-        let mut expanded = Vec::new();
-        while let Some(next) = pending.pop() {
-            let mut has_more = false;
-            if let Some(more) = brace_alternatives(&next) {
-                has_more = true;
-                for item in more.take(MAX_BRACE_EXPANSIONS + 1) {
-                    pending.push(item);
-                    if pending.len() + expanded.len() > MAX_BRACE_EXPANSIONS {
-                        return Err(GlobError::BraceExpansionLimit {
-                            pattern: pattern.to_string(),
-                            limit: MAX_BRACE_EXPANSIONS,
-                        });
-                    }
-                }
-            }
-            if !has_more {
-                expanded.push(next);
-            }
-        }
+    if let Some(expanded) = expand_brace_patterns(pattern)? {
         let mut paths = Vec::new();
         let mut diagnostics = Vec::new();
         for p in expanded {
@@ -255,7 +262,7 @@ pub fn glob_files(pattern: &str, cwd: &Path) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-fn try_glob_files_single(
+pub(crate) fn try_glob_files_single(
     pattern: &str,
     original_pattern: &str,
     cwd: &Path,

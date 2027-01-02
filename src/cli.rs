@@ -3,7 +3,8 @@ use colored::Colorize;
 use crate::config::{load_config, Config, SkipDynamicImports};
 use crate::parser::consts::DependencyKind;
 use crate::parser::parser::{
-    try_glob_files, try_parse_dependency_tree_sync, GlobError, GlobOutput,
+    expand_brace_patterns, try_glob_files_single, try_parse_dependency_tree_sync, GlobError,
+    GlobOptions, GlobOutput,
 };
 use crate::parser::types::{DependencyTree, IsModule, ParseOptions, Progress, SymbolTree};
 use crate::utils;
@@ -484,6 +485,205 @@ fn never_match_regex() -> Regex {
     Regex::new("a^").unwrap()
 }
 
+fn collect_files_recursive(
+    base_dir: &Path,
+    fs_cache: &FsCache,
+    include_file: impl Fn(&OsStr) -> bool,
+) -> GlobOutput {
+    let mut out = Vec::new();
+    let mut diagnostics = Vec::new();
+    if !fs_cache.is_dir(base_dir) {
+        return GlobOutput {
+            paths: out,
+            diagnostics,
+        };
+    }
+
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    visited_dirs.insert(fs_cache.canonicalize(base_dir));
+    let mut stack = vec![base_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Some(entries) = fs_cache.get_dir(&dir) else {
+            let message = match fs::read_dir(&dir) {
+                Err(err) => err.to_string(),
+                Ok(_) => "failed to read directory".to_string(),
+            };
+            diagnostics.push(GlobError::Traversal {
+                path: dir.clone(),
+                message,
+            });
+            continue;
+        };
+        let canon_dir = entries.canonical_dir(&dir).unwrap_or(&dir);
+        for (name, &kind) in &entries.entries {
+            match kind {
+                EntryKind::Dir => {
+                    let canon_sub = canon_dir.join(name);
+                    if visited_dirs.insert(canon_sub) {
+                        stack.push(dir.join(name));
+                    }
+                }
+                EntryKind::File => {
+                    if include_file(name) {
+                        out.push(dir.join(name));
+                    }
+                }
+                EntryKind::Symlink => {
+                    let full = dir.join(name);
+                    if fs_cache.is_dir(&full) {
+                        let canon_sub = fs_cache.canonicalize(&full);
+                        if visited_dirs.insert(canon_sub) {
+                            stack.push(full);
+                        }
+                    } else if fs_cache.is_file(&full) && include_file(name) {
+                        out.push(full);
+                    }
+                }
+                EntryKind::Other => {}
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    GlobOutput {
+        paths: out,
+        diagnostics,
+    }
+}
+
+fn has_recursive_glob(pattern: &str) -> bool {
+    pattern.split('/').any(|component| component == "**")
+}
+
+fn static_glob_prefix(full_pattern: &str) -> PathBuf {
+    let bytes = full_pattern.as_bytes();
+    let Some(meta_pos) = bytes
+        .iter()
+        .position(|b| matches!(b, b'*' | b'?' | b'['))
+    else {
+        return PathBuf::from(full_pattern);
+    };
+    let Some(slash_pos) = full_pattern[..meta_pos].rfind('/') else {
+        return PathBuf::from(".");
+    };
+    let end = if slash_pos == 0 || (slash_pos == 2 && bytes.get(1) == Some(&b':')) {
+        slash_pos + 1
+    } else {
+        slash_pos
+    };
+    if end == 0 {
+        PathBuf::from(".")
+    } else {
+        PathBuf::from(&full_pattern[..end])
+    }
+}
+
+fn try_recursive_glob_files_unused(
+    pattern: &str,
+    original_pattern: &str,
+    cwd: &Path,
+    fs_cache: &FsCache,
+) -> Result<GlobOutput, GlobError> {
+    let normalized = normalize_slashes(pattern);
+    let full_pattern = if Path::new(&normalized).is_absolute() {
+        normalized.clone()
+    } else {
+        let joined = join_paths(&[cwd, Path::new(&normalized)]);
+        normalize_slashes(&joined.to_string_lossy())
+    };
+    let compiled = glob::Pattern::new(&full_pattern).map_err(|err| GlobError::InvalidPattern {
+        pattern: original_pattern.to_string(),
+        message: err.to_string(),
+    })?;
+    let mut match_options = glob::MatchOptions::new();
+    match_options.require_literal_separator = true;
+
+    let scan_root = static_glob_prefix(&full_pattern);
+    let collected = collect_files_recursive(&scan_root, fs_cache, |_| true);
+    let terminal_recursive_only = normalized
+        .trim_end_matches('/')
+        .split('/')
+        .next_back()
+        == Some("**");
+    let mut matches = Vec::new();
+    if !terminal_recursive_only {
+        for path in collected.paths {
+            let normalized_path = if cfg!(windows) {
+                normalize_slashes(&path.to_string_lossy())
+            } else {
+                path.to_string_lossy().into_owned()
+            };
+            if compiled.matches_with(&normalized_path, match_options) {
+                matches.push(path);
+            }
+        }
+    }
+
+    if matches.is_empty() {
+        let direct = if Path::new(&normalized).is_absolute() {
+            PathBuf::from(&normalized)
+        } else {
+            join_paths(&[cwd, Path::new(&normalized)])
+        };
+        if fs_cache.is_file(&direct) {
+            matches.push(direct);
+        }
+    }
+
+    matches.sort();
+    Ok(GlobOutput {
+        paths: matches,
+        diagnostics: collected.diagnostics,
+    })
+}
+
+fn try_glob_files_unused_single(
+    pattern: &str,
+    original_pattern: &str,
+    cwd: &Path,
+    fs_cache: &FsCache,
+) -> Result<GlobOutput, GlobError> {
+    let normalized = normalize_slashes(pattern);
+    if has_recursive_glob(&normalized) {
+        try_recursive_glob_files_unused(pattern, original_pattern, cwd, fs_cache)
+    } else {
+        try_glob_files_single(
+            pattern,
+            original_pattern,
+            cwd,
+            GlobOptions { files_only: true },
+        )
+    }
+}
+
+fn try_glob_files_unused(
+    pattern: &str,
+    cwd: &Path,
+    fs_cache: &FsCache,
+) -> Result<GlobOutput, GlobError> {
+    if let Some(expanded) = expand_brace_patterns(pattern)? {
+        let mut paths = Vec::new();
+        let mut diagnostics = Vec::new();
+        for p in expanded {
+            let sub = try_glob_files_unused_single(&p, pattern, cwd, fs_cache)?;
+            diagnostics.extend(sub.diagnostics);
+            paths.extend(sub.paths);
+        }
+        paths.sort();
+        paths.dedup();
+        if !paths.is_empty() {
+            return Ok(GlobOutput { paths, diagnostics });
+        }
+        let literal = try_glob_files_unused_single(pattern, pattern, cwd, fs_cache)?;
+        diagnostics.extend(literal.diagnostics);
+        return Ok(GlobOutput {
+            paths: literal.paths,
+            diagnostics,
+        });
+    }
+    try_glob_files_unused_single(pattern, pattern, cwd, fs_cache)
+}
+
 fn fast_glob_unused(
     pattern: &str,
     cwd: &Path,
@@ -510,67 +710,28 @@ fn fast_glob_unused(
                         join_paths(&[cwd, Path::new(prefix_raw)])
                     };
                     if fs_cache.is_dir(&base_dir) {
-                        let mut out = Vec::new();
-                        let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
-                        visited_dirs.insert(fs_cache.canonicalize(&base_dir));
-                        let mut stack = vec![base_dir];
-                        while let Some(dir) = stack.pop() {
-                            let Some(entries) = fs_cache.get_dir(&dir) else {
-                                continue;
+                        let collected = collect_files_recursive(&base_dir, fs_cache, |name| {
+                            let Some(name_str) = name.to_str() else {
+                                return false;
                             };
-                            let canon_dir = entries.canonical_dir(&dir).unwrap_or(&dir);
-                            for (name, &kind) in &entries.entries {
-                                let Some(name_str) = name.to_str() else {
-                                    continue;
-                                };
-                                match kind {
-                                    EntryKind::Dir => {
-                                        let canon_sub = canon_dir.join(name);
-                                        if visited_dirs.insert(canon_sub) {
-                                            stack.push(dir.join(name));
-                                        }
-                                    }
-                                    EntryKind::File => {
-                                        let matched = if ext_filter.is_empty() {
-                                            true
-                                        } else if ext_filter == ".*" {
-                                            name_str.contains('.')
-                                        } else {
-                                            name_str.ends_with(ext_filter)
-                                        };
-                                        if matched {
-                                            out.push(canon_dir.join(name));
-                                        }
-                                    }
-                                    EntryKind::Symlink => {
-                                        let full = dir.join(name);
-                                        if fs_cache.is_dir(&full) {
-                                            let canon_sub = fs_cache.canonicalize(&full);
-                                            if visited_dirs.insert(canon_sub) {
-                                                stack.push(full);
-                                            }
-                                        } else if fs_cache.is_file(&full) {
-                                            let matched = if ext_filter.is_empty() {
-                                                true
-                                            } else if ext_filter == ".*" {
-                                                name_str.contains('.')
-                                            } else {
-                                                name_str.ends_with(ext_filter)
-                                            };
-                                            if matched {
-                                                out.push(fs_cache.canonicalize(&full));
-                                            }
-                                        }
-                                    }
-                                    EntryKind::Other => {}
-                                }
+                            if ext_filter.is_empty() {
+                                true
+                            } else if ext_filter == ".*" {
+                                name_str.contains('.')
+                            } else {
+                                name_str.ends_with(ext_filter)
                             }
-                        }
+                        });
+                        let mut out: Vec<PathBuf> = collected
+                            .paths
+                            .into_iter()
+                            .map(|path| fs_cache.canonicalize(&path))
+                            .collect();
                         out.sort_unstable();
                         out.dedup();
                         return Ok(GlobOutput {
                             paths: out,
-                            diagnostics: Vec::new(),
+                            diagnostics: collected.diagnostics,
                         });
                     }
                 }
@@ -578,7 +739,7 @@ fn fast_glob_unused(
         }
     }
 
-    let glob_out = try_glob_files(pattern, cwd)?;
+    let glob_out = try_glob_files_unused(pattern, cwd, fs_cache)?;
     let mut paths: Vec<PathBuf> = glob_out
         .paths
         .into_iter()
@@ -1250,6 +1411,99 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fast_glob_unused_expands_braces_before_recursive_fallback() {
+        let dir = temp_test_dir("brace_recursive_fallback");
+        fs::create_dir_all(dir.join("src/nested")).unwrap();
+        fs::write(dir.join("src/a.ts"), "export const a = 1;\n").unwrap();
+        fs::write(dir.join("src/nested/b.tsx"), "export const b = 1;\n").unwrap();
+        fs::write(dir.join("src/nested/c.js"), "export const c = 1;\n").unwrap();
+
+        let fs_cache = FsCache::new();
+        let res = fast_glob_unused("src/**/*.{ts,tsx}", &dir, &fs_cache).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(res.paths.len(), 2, "unexpected files: {:?}", res.paths);
+        assert!(res.paths.iter().any(|p| p.ends_with("a.ts")));
+        assert!(res.paths.iter().any(|p| p.ends_with("b.tsx")));
+    }
+
+    #[test]
+    fn fast_glob_unused_recursive_fallback_matches_glob_crate() {
+        let dir = temp_test_dir("recursive_fallback_semantics");
+        fs::create_dir_all(dir.join("src/nested/deeper")).unwrap();
+        fs::write(dir.join("src/index.ts"), "export const a = 1;\n").unwrap();
+        fs::write(dir.join("src/used.ts"), "export const u = 1;\n").unwrap();
+        fs::write(dir.join("src/nested/deep.ts"), "export const d = 1;\n").unwrap();
+        fs::write(dir.join("src/nested/index.tsx"), "export const x = 1;\n").unwrap();
+        fs::write(dir.join("src/nested/.hidden.ts"), "export const h = 1;\n").unwrap();
+        fs::write(dir.join("src/nested/deeper/index.ts"), "export const di = 1;\n").unwrap();
+        fs::write(dir.join("src/other.txt"), "text\n").unwrap();
+
+        let fs_cache = FsCache::new();
+        let mut results = Vec::new();
+        for pattern in [
+            "src/**/*.t?",
+            "src/**/[u]sed.ts",
+            "src/**/index?.ts",
+            "src/**",
+            "src/**/**/index.ts",
+            "src/**/nested/*.ts",
+            "src/*/**/*.ts",
+            "src/**/deep*.ts",
+            "src/**/*hidden.ts",
+            "src/**/.hidden.ts",
+        ] {
+            let actual = fast_glob_unused(pattern, &dir, &fs_cache).unwrap();
+            let normalized = normalize_slashes(pattern);
+            let joined = join_paths(&[&dir, Path::new(&normalized)]);
+            let full_pattern = normalize_slashes(&joined.to_string_lossy());
+            let mut expected: Vec<PathBuf> = glob::glob(&full_pattern)
+                .unwrap()
+                .filter_map(std::result::Result::ok)
+                .filter(|path| path.is_file())
+                .map(|path| fs_cache.canonicalize(&path))
+                .collect();
+            expected.sort_unstable();
+            expected.dedup();
+            results.push((pattern, actual.paths, expected));
+        }
+        let _ = fs::remove_dir_all(&dir);
+
+        for (pattern, actual, expected) in results {
+            assert_eq!(actual, expected, "pattern {}", pattern);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fast_glob_unused_reports_unreadable_directories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let dir = temp_test_dir("unreadable_dir");
+        fs::create_dir_all(dir.join("src/secret")).unwrap();
+        fs::write(dir.join("src/a.ts"), "export const a = 1;\n").unwrap();
+        fs::write(dir.join("src/secret/hidden.ts"), "export const hidden = 2;\n").unwrap();
+        fs::set_permissions(dir.join("src/secret"), fs::Permissions::from_mode(0o000)).unwrap();
+
+        let fs_cache = FsCache::new();
+        let res = fast_glob_unused("src/**/*.ts", &dir, &fs_cache).unwrap();
+
+        let _ = fs::set_permissions(dir.join("src/secret"), fs::Permissions::from_mode(0o755));
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(res.paths.iter().any(|p| p.ends_with("a.ts")));
+        assert!(!res.paths.iter().any(|p| p.ends_with("hidden.ts")));
+        assert!(res.diagnostics.iter().any(|diag| matches!(
+            diag,
+            GlobError::Traversal { path, .. } if path.ends_with("secret")
+        )));
     }
 
     #[cfg(unix)]

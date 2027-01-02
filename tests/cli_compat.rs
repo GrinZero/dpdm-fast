@@ -277,6 +277,35 @@ fn detect_unused_terminates_cleanly_on_symlink_cycle() {
     assert!(stdout.contains("src/nested/deep.ts"), "got:\n{}", stdout);
 }
 
+#[cfg(unix)]
+#[test]
+fn detect_unused_fallback_terminates_on_branching_symlink_cycle() {
+    use std::os::unix::fs::symlink;
+
+    let dir = temp_project_dir("unused_fallback_symlink_cycle");
+    symlink(dir.join("src"), dir.join("src/loop_a")).unwrap();
+    symlink(dir.join("src"), dir.join("src/loop_b")).unwrap();
+
+    let output = run_dpdm(
+        &[
+            "src/index.ts",
+            "--no-progress",
+            "--no-tree",
+            "--no-warning",
+            "--no-circular",
+            "--detect-unused-files-from",
+            "src/**/*.t?",
+        ],
+        &dir,
+    );
+    let _ = fs::remove_dir_all(&dir);
+
+    assert!(output.status.success(), "{:?}", output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("src/unused.ts"), "got:\n{}", stdout);
+    assert!(stdout.contains("src/nested/deep.ts"), "got:\n{}", stdout);
+}
+
 #[test]
 fn default_extensions_parse_mts_cts_cjs_and_detect_cycles() {
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
