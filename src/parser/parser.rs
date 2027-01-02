@@ -480,6 +480,7 @@ impl CrawlContext {
                 &id,
                 self.options.transform,
                 self.options.skip_dynamic_imports,
+                self.options.enable_comments,
             ) {
                 ScanOutcome::Deps(raw_deps) => {
                     if let Some(t) = t_parse {
@@ -532,6 +533,7 @@ impl CrawlContext {
                 self.options.transform,
                 self.options.symbol,
                 self.options.skip_dynamic_imports,
+                self.options.enable_comments,
                 &self.options.is_module,
             );
             if let Some(t) = t_parse {

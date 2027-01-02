@@ -528,6 +528,7 @@ fn issue_31_dpdm_ignore_on_exported_dynamic_import_with_and_without_transform() 
             "--no-tree",
             "--warning=false",
             "--no-progress",
+            "--enable-comments",
             "--exit-code",
             "circular:1",
             "-o",
@@ -542,13 +543,39 @@ fn issue_31_dpdm_ignore_on_exported_dynamic_import_with_and_without_transform() 
         assert_eq!(
             output.status.code(),
             Some(0),
-            "@dpdm-ignore on exported dynamic import should exit 0 (transform={transform})\nstdout:\n{}\nstderr:\n{}",
+            "@dpdm-ignore on exported dynamic import should exit 0 with --enable-comments (transform={transform})\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
         let json: Value = serde_json::from_slice(&fs::read(&out_path).unwrap()).unwrap();
         assert_eq!(json["tree"]["main.ts"], serde_json::json!([]), "{json}");
         assert_eq!(json["circulars"], serde_json::json!([]), "{json}");
+
+        // Without --enable-comments (default), @dpdm-ignore is not honored
+        let out_default = dir.join(format!("out_default_{transform}.json"));
+        let mut default_args = vec![
+            "--no-tree",
+            "--warning=false",
+            "--no-progress",
+            "--exit-code",
+            "circular:1",
+            "-o",
+            out_default.to_str().unwrap(),
+            "./main.ts",
+            "./feature.ts",
+        ];
+        if transform {
+            default_args.push("-T");
+        }
+        let default_output = run_dpdm(&default_args, &dir);
+        assert_eq!(
+            default_output.status.code(),
+            Some(1),
+            "@dpdm-ignore should be ignored by default without --enable-comments (transform={transform})"
+        );
+        let default_json: Value = serde_json::from_slice(&fs::read(&out_default).unwrap()).unwrap();
+        assert_eq!(default_json["tree"]["main.ts"].as_array().unwrap().len(), 3, "{default_json}");
+        assert!(!default_json["circulars"].as_array().unwrap().is_empty(), "{default_json}");
     }
 
     let _ = fs::remove_dir_all(&dir);

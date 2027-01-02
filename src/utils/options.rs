@@ -4,6 +4,25 @@ use regex::Regex;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub const DEFAULT_EXTENSIONS: &[&str] = &[
+    "", ".ts", ".tsx", ".mts", ".cts", ".mjs", ".cjs", ".js", ".jsx", ".json",
+];
+
+pub const DEFAULT_JS_EXTENSIONS: &[&str] = &[
+    ".ts", ".tsx", ".mts", ".cts", ".mjs", ".cjs", ".js", ".jsx",
+];
+
+pub fn default_extensions() -> Vec<String> {
+    DEFAULT_EXTENSIONS.iter().map(|s| (*s).to_string()).collect()
+}
+
+pub fn default_js_extensions() -> Vec<String> {
+    DEFAULT_JS_EXTENSIONS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
 pub fn normalize_ext_list(raw: &[String]) -> Vec<String> {
     raw.iter()
         .filter(|s| !s.trim().is_empty())
@@ -27,29 +46,16 @@ pub fn try_normalize_options(options: Option<ParseOptions>) -> Result<ParseOptio
     let mut new_options = ParseOptions {
         cwd: current_dir.clone(),
         context: String::new(),
-        extensions: vec![
-            "".to_string(),
-            ".ts".to_string(),
-            ".tsx".to_string(),
-            ".mjs".to_string(),
-            ".js".to_string(),
-            ".jsx".to_string(),
-            ".json".to_string(),
-        ],
+        extensions: default_extensions(),
         symbol: false,
-        js: vec![
-            ".ts".to_string(),
-            ".tsx".to_string(),
-            ".mjs".to_string(),
-            ".js".to_string(),
-            ".jsx".to_string(),
-        ],
+        js: default_js_extensions(),
         include: Regex::new(".*").unwrap(),
         exclude: Regex::new("node_modules").unwrap(),
         tsconfig: None,
         tsconfig_is_explicit: None,
         transform: false,
         skip_dynamic_imports: false,
+        enable_comments: false,
         progress: None,
         on_progress: None,
         is_module: IsModule::Unknown,
@@ -74,6 +80,7 @@ pub fn try_normalize_options(options: Option<ParseOptions>) -> Result<ParseOptio
         new_options.tsconfig_is_explicit = opts.tsconfig_is_explicit;
         new_options.transform = opts.transform;
         new_options.skip_dynamic_imports = opts.skip_dynamic_imports;
+        new_options.enable_comments = opts.enable_comments;
         new_options.progress = opts.progress;
         new_options.on_progress = opts.on_progress;
         new_options.exclude = opts.exclude;
