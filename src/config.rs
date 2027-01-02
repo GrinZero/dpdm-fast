@@ -43,8 +43,15 @@ impl StringOrVec {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum SkipDynamicImports {
+    Tree,
+    Circular,
+}
+
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<StringOrVec>,
@@ -81,7 +88,7 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detect_unused_files_from: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub skip_dynamic_imports: Option<String>,
+    pub skip_dynamic_imports: Option<SkipDynamicImports>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skip_imports: Option<StringOrVec>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -104,6 +111,97 @@ pub fn find_config_file(cwd: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn deserialize_config_value(mut value: Value, filename: &Path) -> Result<Config, String> {
+    let Some(map) = value.as_object_mut() else {
+        return Err("dpdm config should export an object".to_string());
+    };
+    map.remove("$schema");
+    serde_json::from_value(value)
+        .map_err(|e| format!("Invalid config {}: {}", filename.display(), e))
+}
+
+fn format_js_regex(source: &str, flags: &str) -> Result<String, String> {
+    let mut has_i = false;
+    let mut has_m = false;
+    let mut has_s = false;
+    let mut has_u = false;
+    let mut unsupported = Vec::new();
+
+    for ch in flags.chars() {
+        match ch {
+            'i' => {
+                if has_i {
+                    return Err(format!(
+                        "Invalid regexp /{}/{}: duplicate flag 'i'",
+                        source, flags
+                    ));
+                }
+                has_i = true;
+            }
+            'm' => {
+                if has_m {
+                    return Err(format!(
+                        "Invalid regexp /{}/{}: duplicate flag 'm'",
+                        source, flags
+                    ));
+                }
+                has_m = true;
+            }
+            's' => {
+                if has_s {
+                    return Err(format!(
+                        "Invalid regexp /{}/{}: duplicate flag 's'",
+                        source, flags
+                    ));
+                }
+                has_s = true;
+            }
+            'u' => {
+                if has_u {
+                    return Err(format!(
+                        "Invalid regexp /{}/{}: duplicate flag 'u'",
+                        source, flags
+                    ));
+                }
+                has_u = true;
+            }
+            other => unsupported.push(other),
+        }
+    }
+
+    if !unsupported.is_empty() {
+        let bad: String = unsupported.into_iter().collect();
+        return Err(format!(
+            "Unsupported regexp flag(s) \"{}\" in /{}/{}: only flags i, m, s, u are supported",
+            bad, source, flags
+        ));
+    }
+
+    let mut inline = String::new();
+    if has_i {
+        inline.push('i');
+    }
+    if has_m {
+        inline.push('m');
+    }
+    if has_s {
+        inline.push('s');
+    }
+
+    if inline.is_empty() {
+        Ok(source.to_string())
+    } else {
+        Ok(format!("(?{}){}", inline, source))
+    }
+}
+
+#[derive(Debug)]
+enum StaticParseOutcome {
+    Parsed(Config),
+    Invalid(String),
+    Fallback,
 }
 
 pub fn load_config(cwd: &Path, config_path: Option<&str>) -> Result<Config, String> {
@@ -137,18 +235,17 @@ pub fn load_config(cwd: &Path, config_path: Option<&str>) -> Result<Config, Stri
         let cleaned = strip_jsonc_comments(&raw, true);
         let value: serde_json::Value = serde_json::from_str(&cleaned)
             .map_err(|e| format!("Failed to parse JSON config {}: {}", filename.display(), e))?;
-        if !value.is_object() {
-            return Err("dpdm config should export an object".to_string());
-        }
-        return serde_json::from_value(value)
-            .map_err(|e| format!("Invalid config {}: {}", filename.display(), e));
+        return deserialize_config_value(value, &filename);
     }
 
     // Fast path: parse static JS/TS config literals directly in Rust (<0.05ms, zero Node spawn!).
-    // Any dynamic JS expressions automatically fall back to Node.
+    // Definite config validation errors fail fast without spawning Node;
+    // dynamic JS expressions automatically fall back to Node.
     if let Ok(raw) = fs::read_to_string(&filename) {
-        if let Some(cfg) = try_parse_static_js_ts_config(&raw) {
-            return Ok(cfg);
+        match try_parse_static_js_ts_config(&raw, &filename) {
+            StaticParseOutcome::Parsed(cfg) => return Ok(cfg),
+            StaticParseOutcome::Invalid(err) => return Err(err),
+            StaticParseOutcome::Fallback => {}
         }
     }
 
@@ -160,8 +257,9 @@ pub fn load_config(cwd: &Path, config_path: Option<&str>) -> Result<Config, Stri
 /// `module.exports = { ... }`, `module.exports = defineConfig({ ... })`,
 /// optional leading `import` statements, TS `as ...` / `satisfies ...`,
 /// single/double/backtick strings, booleans, regex literals `/pat/flags`, arrays, comments, and trailing commas.
-/// Returns `None` if anything dynamic is present so the caller falls back to Node.
-fn try_parse_static_js_ts_config(src: &str) -> Option<Config> {
+/// Returns `StaticParseOutcome::Fallback` if anything dynamic is present so the caller falls back to Node,
+/// or `StaticParseOutcome::Invalid` on definite config errors (unknown fields, invalid enums, unsupported regex flags).
+fn try_parse_static_js_ts_config(src: &str, filename: &Path) -> StaticParseOutcome {
     let mut p = StaticCfgParser {
         bytes: src.as_bytes(),
         pos: 0,
@@ -172,77 +270,95 @@ fn try_parse_static_js_ts_config(src: &str) -> Option<Config> {
 
     // Skip leading `import ... from ...;` or `const { defineConfig } = require(...);`
     loop {
-        p.skip_ws_comments()?;
+        if p.skip_ws_comments().is_none() {
+            return StaticParseOutcome::Fallback;
+        }
         if p.pos >= p.bytes.len() {
-            return None;
+            return StaticParseOutcome::Fallback;
         }
         if p.consume_kw(b"import") {
-            p.skip_until_stmt_end()?;
+            if p.skip_until_stmt_end().is_none() {
+                return StaticParseOutcome::Fallback;
+            }
             continue;
         }
         if p.peek_kw(b"export") {
             p.pos += 6;
-            p.skip_ws_comments()?;
-            if !p.consume_kw(b"default") {
-                return None;
+            if p.skip_ws_comments().is_none() || !p.consume_kw(b"default") {
+                return StaticParseOutcome::Fallback;
             }
             break;
         }
         if p.peek_kw(b"module") {
             p.pos += 6;
-            p.skip_ws_comments()?;
-            if !p.consume_byte(b'.') {
-                return None;
-            }
-            p.skip_ws_comments()?;
-            if !p.consume_kw(b"exports") {
-                return None;
-            }
-            p.skip_ws_comments()?;
-            if !p.consume_byte(b'=') {
-                return None;
+            if p.skip_ws_comments().is_none()
+                || !p.consume_byte(b'.')
+                || p.skip_ws_comments().is_none()
+                || !p.consume_kw(b"exports")
+                || p.skip_ws_comments().is_none()
+                || !p.consume_byte(b'=')
+            {
+                return StaticParseOutcome::Fallback;
             }
             break;
         }
         if p.peek_kw(b"const") || p.peek_kw(b"let") || p.peek_kw(b"var") {
             // Only allow `const { defineConfig } = require('dpdm' | 'dpdm-fast');`
             let saved = p.pos;
-            p.skip_until_stmt_end()?;
+            if p.skip_until_stmt_end().is_none() {
+                return StaticParseOutcome::Fallback;
+            }
             let stmt = &p.bytes[saved..p.pos];
             if stmt.windows(12).any(|w| w == b"defineConfig")
                 && stmt.windows(7).any(|w| w == b"require")
             {
                 continue;
             }
-            return None;
+            return StaticParseOutcome::Fallback;
         }
-        return None;
+        return StaticParseOutcome::Fallback;
     }
 
-    p.skip_ws_comments()?;
+    if p.skip_ws_comments().is_none() {
+        return StaticParseOutcome::Fallback;
+    }
     let mut wrapped_parens = false;
     if p.consume_kw(b"defineConfig") {
-        p.skip_ws_comments()?;
-        if !p.consume_byte(b'(') {
-            return None;
+        if p.skip_ws_comments().is_none() || !p.consume_byte(b'(') {
+            return StaticParseOutcome::Fallback;
         }
         wrapped_parens = true;
-        p.skip_ws_comments()?;
+        if p.skip_ws_comments().is_none() {
+            return StaticParseOutcome::Fallback;
+        }
     }
 
-    let val = p.parse_object()?;
+    let val = match p.parse_object() {
+        Ok(Some(v)) => v,
+        Ok(None) => return StaticParseOutcome::Fallback,
+        Err(err) => {
+            return StaticParseOutcome::Invalid(format!(
+                "Invalid config {}: {}",
+                filename.display(),
+                err
+            ))
+        }
+    };
 
     if wrapped_parens {
-        p.skip_ws_comments()?;
-        if !p.consume_byte(b')') {
-            return None;
+        if p.skip_ws_comments().is_none() || !p.consume_byte(b')') {
+            return StaticParseOutcome::Fallback;
         }
     }
 
     // Allow optional trailing `as const` / `as Config` / `satisfies Config` and `;`
-    p.skip_ws_comments()?;
+    if p.skip_ws_comments().is_none() {
+        return StaticParseOutcome::Fallback;
+    }
     if p.consume_kw(b"as") || p.consume_kw(b"satisfies") {
-        p.skip_ws_comments()?;
+        if p.skip_ws_comments().is_none() {
+            return StaticParseOutcome::Fallback;
+        }
         while p.pos < p.bytes.len()
             && (p.bytes[p.pos].is_ascii_alphanumeric()
                 || matches!(p.bytes[p.pos], b'_' | b'$' | b'.' | b'<' | b'>'))
@@ -250,14 +366,18 @@ fn try_parse_static_js_ts_config(src: &str) -> Option<Config> {
             p.pos += 1;
         }
     }
-    p.skip_ws_comments()?;
+    if p.skip_ws_comments().is_none() {
+        return StaticParseOutcome::Fallback;
+    }
     let _ = p.consume_byte(b';');
-    p.skip_ws_comments()?;
-    if p.pos != p.bytes.len() {
-        return None;
+    if p.skip_ws_comments().is_none() || p.pos != p.bytes.len() {
+        return StaticParseOutcome::Fallback;
     }
 
-    serde_json::from_value::<Config>(val).ok()
+    match deserialize_config_value(val, filename) {
+        Ok(cfg) => StaticParseOutcome::Parsed(cfg),
+        Err(err) => StaticParseOutcome::Invalid(err),
+    }
 }
 
 struct StaticCfgParser<'a> {
@@ -343,84 +463,102 @@ impl<'a> StaticCfgParser<'a> {
         Some(())
     }
 
-    fn parse_object(&mut self) -> Option<Value> {
-        self.skip_ws_comments()?;
-        if !self.consume_byte(b'{') {
-            return None;
+    fn parse_object(&mut self) -> Result<Option<Value>, String> {
+        if self.skip_ws_comments().is_none() || !self.consume_byte(b'{') {
+            return Ok(None);
         }
         let mut map = Map::new();
         loop {
-            self.skip_ws_comments()?;
+            if self.skip_ws_comments().is_none() {
+                return Ok(None);
+            }
             if self.consume_byte(b'}') {
-                return Some(Value::Object(map));
+                return Ok(Some(Value::Object(map)));
             }
             let key = if self.pos < self.bytes.len()
                 && (self.bytes[self.pos] == b'\'' || self.bytes[self.pos] == b'"')
             {
-                self.parse_string()?
+                match self.parse_string() {
+                    Some(k) => k,
+                    None => return Ok(None),
+                }
             } else {
-                self.parse_ident()?
+                match self.parse_ident() {
+                    Some(k) => k,
+                    None => return Ok(None),
+                }
             };
-            self.skip_ws_comments()?;
-            if !self.consume_byte(b':') {
-                return None;
+            if self.skip_ws_comments().is_none() || !self.consume_byte(b':') {
+                return Ok(None);
             }
-            self.skip_ws_comments()?;
+            if self.skip_ws_comments().is_none() {
+                return Ok(None);
+            }
             if self.consume_kw(b"undefined") {
                 // Omit undefined fields
             } else {
-                let val = self.parse_value()?;
+                let Some(val) = self.parse_value()? else {
+                    return Ok(None);
+                };
                 map.insert(key, val);
             }
-            self.skip_ws_comments()?;
+            if self.skip_ws_comments().is_none() {
+                return Ok(None);
+            }
             if self.consume_byte(b',') {
                 continue;
             }
             if self.consume_byte(b'}') {
-                return Some(Value::Object(map));
+                return Ok(Some(Value::Object(map)));
             }
-            return None;
+            return Ok(None);
         }
     }
 
-    fn parse_value(&mut self) -> Option<Value> {
-        self.skip_ws_comments()?;
-        if self.pos >= self.bytes.len() {
-            return None;
+    fn parse_value(&mut self) -> Result<Option<Value>, String> {
+        if self.skip_ws_comments().is_none() || self.pos >= self.bytes.len() {
+            return Ok(None);
         }
         let b = self.bytes[self.pos];
         match b {
-            b'\'' | b'"' => Some(Value::String(self.parse_string()?)),
-            b'`' => Some(Value::String(self.parse_static_template()?)),
-            b'/' => Some(Value::String(self.parse_regex_source()?)),
+            b'\'' | b'"' => Ok(self.parse_string().map(Value::String)),
+            b'`' => Ok(self.parse_static_template().map(Value::String)),
+            b'/' => Ok(self.parse_regex_source()?.map(Value::String)),
             b'[' => self.parse_array(),
             b'{' => self.parse_object(),
-            _ if self.consume_kw(b"true") => Some(Value::Bool(true)),
-            _ if self.consume_kw(b"false") => Some(Value::Bool(false)),
-            _ if self.consume_kw(b"null") => Some(Value::Null),
-            _ => None,
+            _ if self.consume_kw(b"true") => Ok(Some(Value::Bool(true))),
+            _ if self.consume_kw(b"false") => Ok(Some(Value::Bool(false))),
+            _ if self.consume_kw(b"null") => Ok(Some(Value::Null)),
+            _ => Ok(None),
         }
     }
 
-    fn parse_array(&mut self) -> Option<Value> {
+    fn parse_array(&mut self) -> Result<Option<Value>, String> {
         if !self.consume_byte(b'[') {
-            return None;
+            return Ok(None);
         }
         let mut arr = Vec::new();
         loop {
-            self.skip_ws_comments()?;
-            if self.consume_byte(b']') {
-                return Some(Value::Array(arr));
+            if self.skip_ws_comments().is_none() {
+                return Ok(None);
             }
-            arr.push(self.parse_value()?);
-            self.skip_ws_comments()?;
+            if self.consume_byte(b']') {
+                return Ok(Some(Value::Array(arr)));
+            }
+            let Some(item) = self.parse_value()? else {
+                return Ok(None);
+            };
+            arr.push(item);
+            if self.skip_ws_comments().is_none() {
+                return Ok(None);
+            }
             if self.consume_byte(b',') {
                 continue;
             }
             if self.consume_byte(b']') {
-                return Some(Value::Array(arr));
+                return Ok(Some(Value::Array(arr)));
             }
-            return None;
+            return Ok(None);
         }
     }
 
@@ -529,9 +667,9 @@ impl<'a> StaticCfgParser<'a> {
         None
     }
 
-    fn parse_regex_source(&mut self) -> Option<String> {
+    fn parse_regex_source(&mut self) -> Result<Option<String>, String> {
         if !self.consume_byte(b'/') {
-            return None;
+            return Ok(None);
         }
         let start = self.pos;
         let mut in_class = false;
@@ -540,7 +678,7 @@ impl<'a> StaticCfgParser<'a> {
             match b {
                 b'\\' => {
                     if self.pos + 1 >= self.bytes.len() {
-                        return None;
+                        return Ok(None);
                     }
                     self.pos += 2;
                 }
@@ -553,21 +691,25 @@ impl<'a> StaticCfgParser<'a> {
                     self.pos += 1;
                 }
                 b'/' if !in_class => {
-                    let source = std::str::from_utf8(&self.bytes[start..self.pos])
-                        .ok()?
-                        .to_string();
+                    let Ok(source) = std::str::from_utf8(&self.bytes[start..self.pos]) else {
+                        return Ok(None);
+                    };
                     self.pos += 1;
+                    let flags_start = self.pos;
                     while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_alphabetic()
                     {
                         self.pos += 1;
                     }
-                    return Some(source);
+                    let Ok(flags) = std::str::from_utf8(&self.bytes[flags_start..self.pos]) else {
+                        return Ok(None);
+                    };
+                    return format_js_regex(source, flags).map(Some);
                 }
-                b'\n' | b'\r' => return None,
+                b'\n' | b'\r' => return Ok(None),
                 _ => self.pos += 1,
             }
         }
-        None
+        Ok(None)
     }
 }
 
@@ -586,13 +728,35 @@ function unwrap(value) {
   return cfg;
 }
 
+function serializeRegExp(re) {
+  let inline = '';
+  let unsupported = '';
+  for (const ch of re.flags) {
+    if (ch === 'i' || ch === 'm' || ch === 's') {
+      inline += ch;
+    } else if (ch === 'u') {
+      // Rust regex is Unicode-aware by default.
+    } else {
+      unsupported += ch;
+    }
+  }
+  if (unsupported) {
+    const err = new Error(
+      `Unsupported regexp flag(s) "${unsupported}" in /${re.source}/${re.flags}: only flags i, m, s, u are supported`
+    );
+    err.dpdmConfigError = true;
+    throw err;
+  }
+  return inline ? `(?${inline})${re.source}` : re.source;
+}
+
 function serializeConfig(cfg) {
   const out = {};
   for (const [k, v] of Object.entries(cfg)) {
     if (v instanceof RegExp) {
-      out[k] = v.source;
+      out[k] = serializeRegExp(v);
     } else if (Array.isArray(v)) {
-      out[k] = v.map((item) => (item instanceof RegExp ? item.source : item));
+      out[k] = v.map((item) => (item instanceof RegExp ? serializeRegExp(item) : item));
     } else {
       out[k] = v;
     }
@@ -659,7 +823,11 @@ async function run() {
 }
 
 run().catch((err) => {
-  process.stderr.write((err && err.stack) || String(err));
+  if (err && err.dpdmConfigError) {
+    process.stderr.write(err.message);
+  } else {
+    process.stderr.write((err && err.stack) || String(err));
+  }
   process.exit(1);
 });
 "#;
@@ -687,14 +855,14 @@ run().catch((err) => {
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    serde_json::from_str::<Config>(&stdout).map_err(|e| {
+    let value: serde_json::Value = serde_json::from_str(&stdout).map_err(|e| {
         format!(
-            "Failed to deserialize config {}: {} (raw: {})",
+            "Failed to parse serialized config {}: {}",
             filename.display(),
-            e,
-            stdout
+            e
         )
-    })
+    })?;
+    deserialize_config_value(value, filename)
 }
 
 #[cfg(test)]
@@ -735,7 +903,10 @@ export default defineConfig({
   ignoreMissWarning: [/^vscode$/, '^virtual:'],
 });
 "#;
-        let cfg = try_parse_static_js_ts_config(src).expect("should parse statically");
+        let cfg = match try_parse_static_js_ts_config(src, Path::new("dpdm.config.ts")) {
+            StaticParseOutcome::Parsed(cfg) => cfg,
+            other => panic!("expected Parsed, got {:?}", other),
+        };
         assert_eq!(cfg.exclude.as_deref(), Some("node_modules"));
         assert_eq!(cfg.transform, Some(true));
         assert_eq!(cfg.warning, Some(false));
@@ -743,5 +914,169 @@ export default defineConfig({
             cfg.ignore_miss_warning.map(|v| v.into_vec()),
             Some(vec!["^vscode$".to_string(), "^virtual:".to_string()])
         );
+    }
+
+    #[test]
+    fn rejects_unknown_fields_in_json_static_ts_and_node_fallback() {
+        let dir = std::env::temp_dir().join(format!("dpdm_cfg_unknown_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. JSON with unknown field
+        fs::write(
+            dir.join("bad.config.json"),
+            r#"{ "files": ["src/index.ts"], "exitcode": "circular:1" }"#,
+        )
+        .unwrap();
+        let err = load_config(&dir, Some("bad.config.json")).unwrap_err();
+        assert!(err.contains("exitcode"), "expected unknown field name, got: {}", err);
+
+        // 2. JSON with $schema is accepted
+        fs::write(
+            dir.join("schema.config.json"),
+            r#"{ "$schema": "https://example.com/dpdm.schema.json", "files": ["src/index.ts"], "tree": false }"#,
+        )
+        .unwrap();
+        let ok = load_config(&dir, Some("schema.config.json")).expect("should allow $schema");
+        assert_eq!(ok.tree, Some(false));
+
+        // 3. Static TS with unknown field fails fast without Node fallback
+        let static_src = r#"export default { files: ['src/index.ts'], excludes: /dist/ };"#;
+        match try_parse_static_js_ts_config(static_src, Path::new("dpdm.config.ts")) {
+            StaticParseOutcome::Invalid(msg) => {
+                assert!(msg.contains("excludes"), "expected field name, got: {}", msg);
+            }
+            other => panic!("expected Invalid without Node fallback, got {:?}", other),
+        }
+
+        // 4. Dynamic CJS (Node fallback) with unknown field
+        fs::write(
+            dir.join("dynamic-bad.config.cjs"),
+            r#"const k = ['src', 'index.ts'].join('/'); module.exports = { files: [k], exitcode: 'circular:1' };"#,
+        )
+        .unwrap();
+        let err_dyn = load_config(&dir, Some("dynamic-bad.config.cjs")).unwrap_err();
+        assert!(
+            err_dyn.contains("exitcode"),
+            "expected unknown field name from Node fallback, got: {}",
+            err_dyn
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_skip_dynamic_imports_enum_values() {
+        let valid_tree = r#"export default { skipDynamicImports: 'tree' };"#;
+        match try_parse_static_js_ts_config(valid_tree, Path::new("dpdm.config.ts")) {
+            StaticParseOutcome::Parsed(cfg) => {
+                assert_eq!(cfg.skip_dynamic_imports, Some(SkipDynamicImports::Tree));
+            }
+            other => panic!("expected Parsed, got {:?}", other),
+        }
+
+        let valid_circ = r#"export default { skipDynamicImports: 'circular' };"#;
+        match try_parse_static_js_ts_config(valid_circ, Path::new("dpdm.config.ts")) {
+            StaticParseOutcome::Parsed(cfg) => {
+                assert_eq!(cfg.skip_dynamic_imports, Some(SkipDynamicImports::Circular));
+            }
+            other => panic!("expected Parsed, got {:?}", other),
+        }
+
+        for bad in [
+            r#"export default { skipDynamicImports: 'all' };"#,
+            r#"export default { skipDynamicImports: 'Circular' };"#,
+            r#"export default { skipDynamicImports: true };"#,
+        ] {
+            match try_parse_static_js_ts_config(bad, Path::new("dpdm.config.ts")) {
+                StaticParseOutcome::Invalid(msg) => {
+                    assert!(
+                        msg.contains("tree") || msg.contains("circular") || msg.contains("invalid type"),
+                        "unexpected error: {}",
+                        msg
+                    );
+                }
+                other => panic!("expected Invalid for {}, got {:?}", bad, other),
+            }
+        }
+    }
+
+    #[test]
+    fn preserves_supported_regex_flags_and_rejects_unsupported_flags_in_both_paths() {
+        // Static path: supported flags i, m, s, u
+        let src = r#"
+export default {
+  exclude: /dist|build/i,
+  include: /^src/ims,
+  ignoreMissWarning: [/^vscode$/iu, /^node:/u],
+};
+"#;
+        let cfg = match try_parse_static_js_ts_config(src, Path::new("dpdm.config.ts")) {
+            StaticParseOutcome::Parsed(cfg) => cfg,
+            other => panic!("expected Parsed, got {:?}", other),
+        };
+        assert_eq!(cfg.exclude.as_deref(), Some("(?i)dist|build"));
+        assert_eq!(cfg.include.as_deref(), Some("(?ims)^src"));
+        assert_eq!(
+            cfg.ignore_miss_warning.map(|v| v.into_vec()),
+            Some(vec!["(?i)^vscode$".to_string(), "^node:".to_string()])
+        );
+        // Verify (?i) applies across alternation in Rust regex
+        let re = regex::Regex::new(cfg.exclude.as_deref().unwrap()).unwrap();
+        assert!(re.is_match("DIST/index.ts"));
+        assert!(re.is_match("BUILD/index.ts"));
+
+        // Static path: unsupported flags fail fast without Node fallback
+        for bad_flag in ["g", "y", "d", "v", "ig"] {
+            let bad_src = format!("export default {{ exclude: /dist/{} }};", bad_flag);
+            match try_parse_static_js_ts_config(&bad_src, Path::new("dpdm.config.ts")) {
+                StaticParseOutcome::Invalid(msg) => {
+                    assert!(
+                        msg.contains("Unsupported regexp flag"),
+                        "expected unsupported flag error for /dist/{}, got: {}",
+                        bad_flag,
+                        msg
+                    );
+                }
+                other => panic!("expected Invalid for /dist/{}, got {:?}", bad_flag, other),
+            }
+        }
+
+        // Static path: duplicate flag
+        let dup_src = "export default { exclude: /dist/ii };";
+        match try_parse_static_js_ts_config(dup_src, Path::new("dpdm.config.ts")) {
+            StaticParseOutcome::Invalid(msg) => {
+                assert!(msg.contains("duplicate flag"), "got: {}", msg);
+            }
+            other => panic!("expected Invalid for duplicate flag, got {:?}", other),
+        }
+
+        // Node fallback path parity
+        let dir = std::env::temp_dir().join(format!("dpdm_cfg_regex_node_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(
+            dir.join("ok.config.cjs"),
+            r#"const p = ['src', 'index.ts'].join('/'); module.exports = { files: [p], exclude: /dist|build/iu, include: /^src/ims };"#,
+        )
+        .unwrap();
+        let node_cfg = load_config(&dir, Some("ok.config.cjs")).expect("node regex flags ok");
+        assert_eq!(node_cfg.exclude.as_deref(), Some("(?i)dist|build"));
+        assert_eq!(node_cfg.include.as_deref(), Some("(?ims)^src"));
+
+        fs::write(
+            dir.join("bad.config.cjs"),
+            r#"const p = ['src', 'index.ts'].join('/'); module.exports = { files: [p], exclude: /dist/g };"#,
+        )
+        .unwrap();
+        let node_err = load_config(&dir, Some("bad.config.cjs")).unwrap_err();
+        assert!(
+            node_err.contains("Unsupported regexp flag"),
+            "expected unsupported flag error from Node path, got: {}",
+            node_err
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,6 +1,6 @@
 use clap::{ArgAction, CommandFactory, Parser};
 use colored::Colorize;
-use crate::config::{load_config, Config};
+use crate::config::{load_config, Config, SkipDynamicImports};
 use crate::parser::consts::DependencyKind;
 use crate::parser::parser::{glob_files, try_parse_dependency_tree_sync};
 use crate::parser::types::{DependencyTree, IsModule, ParseOptions, Progress, SymbolTree};
@@ -12,10 +12,10 @@ use crate::utils::pretty::pretty_tree;
 use crate::utils::progress::default_progress_enabled;
 use crate::utils::shorten::shorten_path;
 use crate::utils::tree::{
-    canonical_tree_keys, group_circulars_by_package_cached,
-    group_dependency_tree_by_package_cached, group_entries_by_package_cached,
-    parse_circular_with_entries, parse_warnings, unique_circulars, PackageNameCache,
-    SkippedImport, WarningOptions,
+    canonical_tree_keys, create_skipped_imports_regex, group_circulars_by_package_cached,
+    group_dependency_tree_by_package_cached, group_entries_by_package_cached, parse_warnings,
+    try_parse_circular_with_entries, unique_circulars, PackageNameCache, SkippedImport,
+    WarningOptions,
 };
 use regex::Regex;
 use std::collections::HashSet;
@@ -92,8 +92,12 @@ struct Args {
     no_warning: bool,
 
     /// Enable symbol-level dependency analysis (dpdm-fast extension)
-    #[arg(short = 'S', long, action = ArgAction::SetTrue)]
+    #[arg(short = 'S', long, action = ArgAction::SetTrue, overrides_with = "no_symbol")]
     symbol: bool,
+
+    /// Disable symbol-level dependency analysis
+    #[arg(long, action = ArgAction::SetTrue, overrides_with = "symbol")]
+    no_symbol: bool,
 
     /// The tsconfig path, which is used for resolve path alias
     #[arg(long)]
@@ -124,8 +128,8 @@ struct Args {
     detect_unused_files_from: Option<String>,
 
     /// Skip parse import(...) statement (`tree` or `circular`)
-    #[arg(long, short = 'd', value_parser = ["tree", "circular"])]
-    skip_dynamic_imports: Option<String>,
+    #[arg(long, short = 'd', value_enum)]
+    skip_dynamic_imports: Option<SkipDynamicImports>,
 
     /// Skip import edges from circular checks. Values are regexp ISSUER:DEPENDENCY pairs.
     #[arg(long, action = ArgAction::Append)]
@@ -140,8 +144,12 @@ struct Args {
     ignore_skip_warning: Vec<String>,
 
     /// Print dependencies and circulars grouped by nearest package.json
-    #[arg(long, action = ArgAction::SetTrue)]
+    #[arg(long, action = ArgAction::SetTrue, overrides_with = "no_group_by_package")]
     group_by_package: bool,
+
+    /// Do not group dependencies and circulars by nearest package.json
+    #[arg(long, action = ArgAction::SetTrue, overrides_with = "group_by_package")]
+    no_group_by_package: bool,
 }
 
 #[inline]
@@ -417,14 +425,36 @@ fn parse_skip_imports(raw: &[String], context: &str) -> Result<Vec<SkippedImport
         for item in entry.split(',').filter(|s| !s.is_empty()) {
             let parts: Vec<&str> = item.split(':').collect();
             if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
-                return Err("skip import should be in the format ISSUER:DEPENDENCY".to_string());
+                return Err(format!(
+                    "Invalid skipImports rule \"{}\": skip import should be in the format ISSUER:DEPENDENCY",
+                    item
+                ));
             }
-            result.push((
-                normalize_circular_id(context, parts[0]),
-                normalize_circular_id(context, parts[1]),
-            ));
+            let issuer = normalize_circular_id(context, parts[0]);
+            let dependency = normalize_circular_id(context, parts[1]);
+            Regex::new(&issuer).map_err(|e| {
+                format!(
+                    "Invalid skipImports regexp in rule \"{}\" (issuer \"{}\"): {}",
+                    item, issuer, e
+                )
+            })?;
+            Regex::new(&dependency).map_err(|e| {
+                format!(
+                    "Invalid skipImports regexp in rule \"{}\" (dependency \"{}\"): {}",
+                    item, dependency, e
+                )
+            })?;
+            let pair_pattern = format!("^(?:{}:{})$", issuer, dependency);
+            Regex::new(&pair_pattern).map_err(|e| {
+                format!(
+                    "Invalid skipImports regexp in rule \"{}\": {}",
+                    item, e
+                )
+            })?;
+            result.push((issuer, dependency));
         }
     }
+    create_skipped_imports_regex(&result)?;
     Ok(result)
 }
 
@@ -542,6 +572,8 @@ fn normalize_boolean_args(args: impl IntoIterator<Item = OsString>) -> Vec<OsStr
             "--circular" => Some(("--circular", "--no-circular")),
             "--progress" => Some(("--progress", "--no-progress")),
             "-T" | "--transform" => Some(("--transform", "--no-transform")),
+            "-S" | "--symbol" => Some(("--symbol", "--no-symbol")),
+            "--group-by-package" => Some(("--group-by-package", "--no-group-by-package")),
             _ => None,
         };
         let Some((enable, disable)) = names else {
@@ -692,14 +724,18 @@ where
         config.progress,
         default_progress_enabled(),
     );
-    let group_by_package = args.group_by_package || config.group_by_package.unwrap_or(false);
+    let group_by_package = resolve_bool_flag(
+        args.group_by_package,
+        args.no_group_by_package,
+        config.group_by_package,
+        false,
+    );
     let transform = resolve_bool_flag(args.transform, args.no_transform, config.transform, false);
-    let symbol = args.symbol || config.symbol.unwrap_or(false);
+    let symbol = resolve_bool_flag(args.symbol, args.no_symbol, config.symbol, false);
 
     let skip_dynamic_imports = args
         .skip_dynamic_imports
-        .clone()
-        .or_else(|| config.skip_dynamic_imports.clone());
+        .or(config.skip_dynamic_imports);
 
     let output = args.output.clone().or_else(|| config.output.clone());
     let detect_unused_files_from = args
@@ -841,7 +877,7 @@ where
         tsconfig_is_explicit: None,
         transform,
         symbol,
-        skip_dynamic_imports: skip_dynamic_imports.as_deref() == Some("tree"),
+        skip_dynamic_imports: skip_dynamic_imports == Some(SkipDynamicImports::Tree),
         is_module: IsModule::Unknown,
         progress: None,
         on_progress: None,
@@ -899,22 +935,34 @@ where
         entries.clone()
     };
 
-    let skip_dyn_circular = skip_dynamic_imports.as_deref() == Some("circular");
+    let skip_dyn_circular = skip_dynamic_imports == Some(SkipDynamicImports::Circular);
     let circulars: Vec<Vec<String>> = if show_circular || output.is_some() || !exit_codes.is_empty()
     {
         if group_by_package {
-            let mut combined = parse_circular_with_entries(
+            let mut combined = match try_parse_circular_with_entries(
                 displayed_tree,
                 &displayed_entries,
                 skip_dyn_circular,
                 &skipped_imports,
-            );
-            let file_circulars = parse_circular_with_entries(
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("{}", e);
+                    return 1;
+                }
+            };
+            let file_circulars = match try_parse_circular_with_entries(
                 &dependency_tree,
                 &entries,
                 skip_dyn_circular,
                 &skipped_imports,
-            );
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("{}", e);
+                    return 1;
+                }
+            };
             combined.extend(group_circulars_by_package_cached(
                 &file_circulars,
                 &context,
@@ -922,12 +970,18 @@ where
             ));
             unique_circulars(combined)
         } else {
-            parse_circular_with_entries(
+            match try_parse_circular_with_entries(
                 displayed_tree,
                 &entries,
                 skip_dyn_circular,
                 &skipped_imports,
-            )
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("{}", e);
+                    return 1;
+                }
+            }
         }
     } else {
         vec![]
@@ -1057,4 +1111,80 @@ where
     }
 
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn norm(args: &[&str]) -> Vec<String> {
+        normalize_boolean_args(args.iter().map(OsString::from))
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn normalize_boolean_args_handles_symbol_and_group_by_package() {
+        assert_eq!(
+            norm(&["dpdm", "--symbol", "false", "src/index.ts"]),
+            vec!["dpdm", "--no-symbol", "src/index.ts"]
+        );
+        assert_eq!(
+            norm(&["dpdm", "-S", "false", "src/index.ts"]),
+            vec!["dpdm", "--no-symbol", "src/index.ts"]
+        );
+        assert_eq!(
+            norm(&["dpdm", "--symbol=true", "--group-by-package=false", "src/index.ts"]),
+            vec!["dpdm", "--symbol", "--no-group-by-package", "src/index.ts"]
+        );
+        assert_eq!(
+            norm(&["dpdm", "--group-by-package", "false", "src/index.ts"]),
+            vec!["dpdm", "--no-group-by-package", "src/index.ts"]
+        );
+
+        let parsed = Args::try_parse_from(normalize_boolean_args(
+            ["dpdm", "-S", "--symbol=false", "--group-by-package", "--no-group-by-package", "src/a.ts"]
+                .into_iter()
+                .map(OsString::from),
+        ))
+        .expect("should parse overridden boolean flags");
+        assert!(!parsed.symbol);
+        assert!(parsed.no_symbol);
+        assert!(!parsed.group_by_package);
+        assert!(parsed.no_group_by_package);
+        assert_eq!(parsed.files, vec!["src/a.ts"]);
+
+        assert!(!resolve_bool_flag(parsed.symbol, parsed.no_symbol, Some(true), false));
+        assert!(!resolve_bool_flag(
+            parsed.group_by_package,
+            parsed.no_group_by_package,
+            Some(true),
+            false
+        ));
+    }
+
+    #[test]
+    fn parse_skip_imports_rejects_invalid_regex_with_rule_context() {
+        let ok = parse_skip_imports(
+            &["src/a.ts:src/b.ts".to_string(), "src/c.ts:.*".to_string()],
+            "/repo",
+        )
+        .expect("valid skipImports should succeed");
+        assert_eq!(ok.len(), 2);
+
+        let err = parse_skip_imports(
+            &["src/a.ts:src/b.ts".to_string(), "src/a.ts:[invalid".to_string()],
+            "/repo",
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("src/a.ts:[invalid"),
+            "expected offending rule in error, got: {}",
+            err
+        );
+
+        let bad_fmt = parse_skip_imports(&["no_colon".to_string()], "/repo").unwrap_err();
+        assert!(bad_fmt.contains("no_colon"), "got: {}", bad_fmt);
+    }
 }

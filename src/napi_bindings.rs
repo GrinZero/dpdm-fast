@@ -17,9 +17,10 @@ use crate::utils::tree::{
     canonical_tree_keys, get_package_name as rs_get_package_name,
     group_circulars_by_package as rs_group_circulars_by_package,
     group_dependency_tree_by_package as rs_group_dependency_tree_by_package,
-    group_entries_by_package as rs_group_entries_by_package, parse_circular_ordered,
+    group_entries_by_package as rs_group_entries_by_package,
     parse_dependents as rs_parse_dependents, parse_warnings_with_dependents,
-    unique_circulars as rs_unique_circulars, SkippedImport, WarningOptions,
+    try_parse_circular_ordered, unique_circulars as rs_unique_circulars, SkippedImport,
+    WarningOptions,
 };
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::{ErrorStrategy, ThreadsafeFunction, ThreadsafeFunctionCallMode};
@@ -638,7 +639,7 @@ pub fn parse_circular_napi(
             Some((a, b))
         })
         .collect();
-    Ok(parse_circular_ordered(&ordered, skip_dyn, &skipped))
+    try_parse_circular_ordered(&ordered, skip_dyn, &skipped).map_err(Error::from_reason)
 }
 
 #[napi(js_name = "parseDependents")]
