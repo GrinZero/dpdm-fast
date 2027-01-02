@@ -61,6 +61,7 @@ pub struct ParseOptions {
     pub symbol: bool,
     pub transform: bool,
     pub skip_dynamic_imports: bool,
+    pub enable_comments: bool,
     pub is_module: IsModule, // 是否是 ESM 模块
 }
 
@@ -72,22 +73,8 @@ impl Default for ParseOptions {
         Self {
             cwd: current_dir,
             context: String::new(),
-            extensions: vec![
-                "".to_string(),
-                ".ts".to_string(),
-                ".tsx".to_string(),
-                ".mjs".to_string(),
-                ".js".to_string(),
-                ".jsx".to_string(),
-                ".json".to_string(),
-            ],
-            js: vec![
-                ".ts".to_string(),
-                ".tsx".to_string(),
-                ".mjs".to_string(),
-                ".js".to_string(),
-                ".jsx".to_string(),
-            ],
+            extensions: crate::utils::options::default_extensions(),
+            js: crate::utils::options::default_js_extensions(),
             include: Regex::new(".*").unwrap(),
             exclude: Regex::new("node_modules").unwrap(),
             tsconfig: None,
@@ -97,6 +84,7 @@ impl Default for ParseOptions {
             symbol: false,
             transform: false,
             skip_dynamic_imports: false,
+            enable_comments: false,
             is_module: IsModule::Unknown,
         }
     }

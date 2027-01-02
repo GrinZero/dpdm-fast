@@ -96,13 +96,29 @@ describe('parser', () => {
     ]);
   });
 
-  it('should ignore imports preceded by @dpdm-ignore comments', async () => {
+  it('should ignore imports preceded by @dpdm-ignore comments only when enableComments is true', async () => {
     const entries = [
       'packages/comment-ignore/src/index.ts',
       'packages/comment-ignore/src/cycle-b.ts',
     ];
+
+    // Disabled by default (upstream dpdm v5.0 parity)
+    const defaultTree = await parseDependencyTree(entries, {
+      cwd: fixture,
+    });
+    expect(
+      defaultTree['packages/comment-ignore/src/index.ts']?.length,
+    ).toBeGreaterThan(0);
+    expect(parseCircular(defaultTree)).toEqual([
+      [
+        'packages/comment-ignore/src/index.ts',
+        'packages/comment-ignore/src/cycle-b.ts',
+      ],
+    ]);
+
     const tree = await parseDependencyTree(entries, {
       cwd: fixture,
+      enableComments: true,
     });
 
     expect(tree['packages/comment-ignore/src/index.ts']).toEqual([]);
@@ -122,8 +138,40 @@ describe('parser', () => {
       await parseDependencyTree(entries, {
         cwd: fixture,
         transform: true,
+        enableComments: true,
       }),
     ).toEqual(tree);
+  });
+
+  it('should resolve and parse .mts, .cts, and .cjs modules by default', async () => {
+    const tmpDir = fs.realpathSync.native(
+      fs.mkdtempSync(path.join(os.tmpdir(), 'dpdm-dual-ext-')),
+    );
+    try {
+      fs.writeFileSync(
+        path.join(tmpDir, 'entry.mts'),
+        "import './helper';\nimport './cjs_mod';\nexport const fromMts = 1;\n",
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'helper.cts'),
+        "import './cjs_mod';\nexport const fromCts = 2;\n",
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, 'cjs_mod.cjs'),
+        "const entry = require('./entry');\nmodule.exports = { entry };\n",
+      );
+
+      const tree = await parseDependencyTree('entry.mts', { cwd: tmpDir });
+      expect(tree['entry.mts']?.map((d) => d.id)).toEqual([
+        'helper.cts',
+        'cjs_mod.cjs',
+      ]);
+      expect(tree['helper.cts']?.map((d) => d.id)).toEqual(['cjs_mod.cjs']);
+      expect(tree['cjs_mod.cjs']?.map((d) => d.id)).toEqual(['entry.mts']);
+      expect(parseCircular(tree).length).toBeGreaterThan(0);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it('should resolve dependencies from the nearest package tsconfig', async () => {
@@ -638,10 +686,19 @@ describe('parser', () => {
       for (const transform of [false, true]) {
         const tree = await parseDependencyTree(
           ['ignored-main.ts', 'ignored-feature.ts'],
-          { cwd: tmpDir, transform },
+          { cwd: tmpDir, transform, enableComments: true },
         );
         expect(tree['ignored-main.ts']).toEqual([]);
         expect(parseCircular(tree)).toEqual([]);
+
+        const defaultTree = await parseDependencyTree(
+          ['ignored-main.ts', 'ignored-feature.ts'],
+          { cwd: tmpDir, transform },
+        );
+        expect(defaultTree['ignored-main.ts']).toHaveLength(1);
+        expect(parseCircular(defaultTree)).toEqual([
+          ['ignored-main.ts', 'ignored-feature.ts'],
+        ]);
       }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });

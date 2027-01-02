@@ -189,8 +189,8 @@ fn upstream_dpdm_ignore_comments_plain_and_transform() {
     let fixture_str = fixture.to_string_lossy().to_string();
 
     for (name, extra_args) in [
-        ("dpdm_ignore_plain", vec![]),
-        ("dpdm_ignore_transform", vec!["-T"]),
+        ("dpdm_ignore_plain", vec!["--enable-comments"]),
+        ("dpdm_ignore_transform", vec!["--enable-comments", "-T"]),
     ] {
         let mut args = vec![
             "--cwd",
@@ -227,6 +227,33 @@ fn upstream_dpdm_ignore_comments_plain_and_transform() {
         assert!(json["tree"].get("packages/ui/src/index.ts").is_none());
         assert_eq!(json["circulars"], serde_json::json!([]));
     }
+
+    // By default (without --enable-comments), @dpdm-ignore comments are not honored
+    let (_, default_json) = run_dpdm_json(
+        &[
+            "--cwd",
+            &fixture_str,
+            "--no-tree",
+            "--no-warning",
+            "packages/comment-ignore/src/index.ts",
+            "packages/comment-ignore/src/cycle-b.ts",
+        ],
+        &repo_root(),
+        "dpdm_ignore_default_disabled",
+    );
+    assert!(
+        !default_json["tree"]["packages/comment-ignore/src/index.ts"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        default_json["circulars"],
+        serde_json::json!([[
+            "packages/comment-ignore/src/index.ts",
+            "packages/comment-ignore/src/cycle-b.ts"
+        ]])
+    );
 }
 
 #[test]

@@ -46,6 +46,7 @@ pub struct NativeParseOptions {
     pub transform: Option<bool>,
     pub symbol: Option<bool>,
     pub skip_dynamic_imports: Option<bool>,
+    pub enable_comments: Option<bool>,
 }
 
 #[napi(object)]
@@ -59,6 +60,7 @@ pub struct NativeNormalizedOptions {
     pub tsconfig: Option<String>,
     pub transform: bool,
     pub skip_dynamic_imports: bool,
+    pub enable_comments: bool,
 }
 
 fn build_regex(pattern: Option<&str>, default_pat: &str, name: &str) -> Result<Regex> {
@@ -103,6 +105,9 @@ fn to_rust_parse_options(opts: &NativeParseOptions) -> Result<ParseOptions> {
     }
     if let Some(skip) = opts.skip_dynamic_imports {
         base.skip_dynamic_imports = skip;
+    }
+    if let Some(enable_comments) = opts.enable_comments {
+        base.enable_comments = enable_comments;
     }
     base.is_module = IsModule::Unknown;
     Ok(base)
@@ -406,6 +411,7 @@ pub fn normalize_options_napi(
         tsconfig: normalized.tsconfig,
         transform: normalized.transform,
         skip_dynamic_imports: normalized.skip_dynamic_imports,
+        enable_comments: normalized.enable_comments,
     })
 }
 

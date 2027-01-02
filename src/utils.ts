@@ -17,13 +17,25 @@ export type Resolver = (
 export const defaultOptions: ParseOptions = {
   cwd: process.cwd(),
   context: process.cwd(),
-  extensions: ['', '.ts', '.tsx', '.mjs', '.js', '.jsx', '.json'],
-  js: ['.ts', '.tsx', '.mjs', '.js', '.jsx'],
+  extensions: [
+    '',
+    '.ts',
+    '.tsx',
+    '.mts',
+    '.cts',
+    '.mjs',
+    '.cjs',
+    '.js',
+    '.jsx',
+    '.json',
+  ],
+  js: ['.ts', '.tsx', '.mts', '.cts', '.mjs', '.cjs', '.js', '.jsx'],
   include: /.*/,
   exclude: /node_modules/,
   tsconfig: undefined,
   transform: false,
   skipDynamicImports: false,
+  enableComments: false,
   onProgress: () => undefined,
 };
 
@@ -63,6 +75,9 @@ export function normalizeOptions(
   if (options.skipDynamicImports !== undefined) {
     nativeOpts.skipDynamicImports = options.skipDynamicImports;
   }
+  if (options.enableComments !== undefined) {
+    nativeOpts.enableComments = options.enableComments;
+  }
 
   const normalized = getNativeBinding().normalizeOptions(nativeOpts);
   return {
@@ -75,6 +90,7 @@ export function normalizeOptions(
     tsconfig: normalized.tsconfig ?? undefined,
     transform: normalized.transform,
     skipDynamicImports: normalized.skipDynamicImports,
+    enableComments: normalized.enableComments,
     onProgress: options.onProgress ?? defaultOptions.onProgress,
   };
 }

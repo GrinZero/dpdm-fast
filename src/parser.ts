@@ -37,6 +37,9 @@ function toNativeParseOptions(
   if (options.skipDynamicImports !== undefined) {
     nativeOpts.skipDynamicImports = options.skipDynamicImports;
   }
+  if (options.enableComments !== undefined) {
+    nativeOpts.enableComments = options.enableComments;
+  }
   return nativeOpts;
 }
 

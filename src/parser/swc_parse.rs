@@ -24,9 +24,10 @@ pub fn parse_file_with_swc(
     transform: bool,
     collect_symbol: bool,
     skip_dynamic_imports: bool,
+    enable_comments: bool,
     is_module: &IsModule,
 ) -> Option<(Vec<Dependency>, Option<SymbolNode>)> {
-    let has_ignore = memmem::find(src.as_bytes(), b"@dpdm-ignore").is_some();
+    let has_ignore = enable_comments && memmem::find(src.as_bytes(), b"@dpdm-ignore").is_some();
     let comments_storage = if has_ignore {
         Some(SingleThreadedComments::default())
     } else {
