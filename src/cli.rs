@@ -493,7 +493,7 @@ enum ScanOp {
 fn collect_files_recursive(
     base_dir: &Path,
     fs_cache: &FsCache,
-    include_file: impl Fn(&OsStr) -> bool,
+    include_file: impl Fn(&Path) -> bool,
     dedup_dirs_globally: bool,
 ) -> GlobOutput {
     let mut out = Vec::new();
@@ -539,15 +539,16 @@ fn collect_files_recursive(
                     stack.push(ScanOp::Enter(dir.join(name)));
                 }
                 EntryKind::File => {
-                    if include_file(name) {
-                        out.push(dir.join(name));
+                    let full = dir.join(name);
+                    if include_file(&full) {
+                        out.push(full);
                     }
                 }
                 EntryKind::Symlink => {
                     let full = dir.join(name);
                     if fs_cache.is_dir(&full) {
                         stack.push(ScanOp::Enter(full));
-                    } else if fs_cache.is_file(&full) && include_file(name) {
+                    } else if fs_cache.is_file(&full) && include_file(&full) {
                         out.push(full);
                     }
                 }
@@ -610,26 +611,29 @@ fn try_recursive_glob_files_unused(
     let mut match_options = glob::MatchOptions::new();
     match_options.require_literal_separator = true;
 
-    let scan_root = static_glob_prefix(&full_pattern);
-    let collected = collect_files_recursive(&scan_root, fs_cache, |_| true, false);
     let terminal_recursive_only = normalized
         .trim_end_matches('/')
         .split('/')
         .next_back()
         == Some("**");
-    let mut matches = Vec::new();
-    if !terminal_recursive_only {
-        for path in collected.paths {
+    let scan_root = static_glob_prefix(&full_pattern);
+    let collected = collect_files_recursive(
+        &scan_root,
+        fs_cache,
+        |path| {
+            if terminal_recursive_only {
+                return false;
+            }
             let normalized_path = if cfg!(windows) {
                 normalize_slashes(&path.to_string_lossy())
             } else {
                 path.to_string_lossy().into_owned()
             };
-            if compiled.matches_with(&normalized_path, match_options) {
-                matches.push(path);
-            }
-        }
-    }
+            compiled.matches_with(&normalized_path, match_options)
+        },
+        false,
+    );
+    let mut matches = collected.paths;
 
     if matches.is_empty() {
         let direct = if Path::new(&normalized).is_absolute() {
@@ -725,8 +729,11 @@ fn fast_glob_unused(
                         let collected = collect_files_recursive(
                             &base_dir,
                             fs_cache,
-                            |name| {
-                                let Some(name_str) = name.to_str() else {
+                            |path| {
+                                let Some(name_str) = path
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                else {
                                     return false;
                                 };
                                 if ext_filter.is_empty() {
