@@ -62,36 +62,39 @@ fn run_dpdm_json(args: &[&str], cwd: &Path, out_file: &Path) -> (Output, Value) 
 }
 
 /// Differential verifier: ensures `fast_scan` (with its SWC fallback) matches pure SWC 100%
-/// across both `transform = false/true` and `skip_dynamic_imports = false/true`.
+/// across `transform`, `skip_dynamic_imports`, and `enable_comments` combinations.
 fn assert_fast_scan_matches_swc(label: &str, filename: &str, src: &str) {
     for transform in [false, true] {
         for skip_dyn in [false, true] {
-            let swc_expected: Vec<(String, DependencyKind)> = parse_file_with_swc(
-                src,
-                filename,
-                PathBuf::from(filename),
-                transform,
-                false,
-                skip_dyn,
-                &IsModule::Unknown,
-            )
-            .map(|(deps, _)| deps.into_iter().map(|d| (d.request, d.kind)).collect())
-            .unwrap_or_default();
+            for enable_comments in [false, true] {
+                let swc_expected: Vec<(String, DependencyKind)> = parse_file_with_swc(
+                    src,
+                    filename,
+                    PathBuf::from(filename),
+                    transform,
+                    false,
+                    skip_dyn,
+                    enable_comments,
+                    &IsModule::Unknown,
+                )
+                .map(|(deps, _)| deps.into_iter().map(|d| (d.request, d.kind)).collect())
+                .unwrap_or_default();
 
-            let actual: Vec<(String, DependencyKind)> =
-                match scan_dependencies(src, filename, transform, skip_dyn) {
-                    ScanOutcome::Deps(raw) => raw
-                        .into_iter()
-                        .map(|d| (d.request.into_owned(), d.kind))
-                        .collect(),
-                    ScanOutcome::FallbackToSwc => swc_expected.clone(),
-                };
+                let actual: Vec<(String, DependencyKind)> =
+                    match scan_dependencies(src, filename, transform, skip_dyn, enable_comments) {
+                        ScanOutcome::Deps(raw) => raw
+                            .into_iter()
+                            .map(|d| (d.request.into_owned(), d.kind))
+                            .collect(),
+                        ScanOutcome::FallbackToSwc => swc_expected.clone(),
+                    };
 
-            assert_eq!(
-                actual, swc_expected,
-                "fast_scan != SWC for case `{}` (file={}, transform={}, skip_dyn={})",
-                label, filename, transform, skip_dyn
-            );
+                assert_eq!(
+                    actual, swc_expected,
+                    "fast_scan != SWC for case `{}` (file={}, transform={}, skip_dyn={}, enable_comments={})",
+                    label, filename, transform, skip_dyn, enable_comments
+                );
+            }
         }
     }
 }

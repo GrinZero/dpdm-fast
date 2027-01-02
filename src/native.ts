@@ -16,6 +16,7 @@ export interface NativeParseOptions {
   transform?: boolean;
   symbol?: boolean;
   skipDynamicImports?: boolean;
+  enableComments?: boolean;
 }
 
 export interface NativeNormalizedOptions {
@@ -28,6 +29,7 @@ export interface NativeNormalizedOptions {
   tsconfig?: string | null;
   transform: boolean;
   skipDynamicImports: boolean;
+  enableComments: boolean;
 }
 
 export interface NativeCachedResolverInstance {

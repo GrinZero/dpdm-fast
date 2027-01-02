@@ -8,7 +8,9 @@ use crate::parser::parser::{
 use crate::parser::types::{DependencyTree, IsModule, ParseOptions, Progress, SymbolTree};
 use crate::utils;
 use crate::utils::fs_cache::{EntryKind, FsCache};
-use crate::utils::options::{normalize_ext_list, try_normalize_options};
+use crate::utils::options::{
+    default_extensions, default_js_extensions, normalize_ext_list, try_normalize_options,
+};
 use crate::utils::path::{join_paths, normalize_slashes, relative_path};
 use crate::utils::pretty::pretty_tree;
 use crate::utils::progress::default_progress_enabled;
@@ -144,6 +146,14 @@ struct Args {
     /// Print dependencies and circulars grouped by nearest package.json
     #[arg(long, action = ArgAction::SetTrue)]
     group_by_package: bool,
+
+    /// Honor `@dpdm-ignore` comments to ignore dependencies
+    #[arg(long, action = ArgAction::SetTrue, overrides_with = "no_enable_comments")]
+    enable_comments: bool,
+
+    /// Do not honor `@dpdm-ignore` comments
+    #[arg(long, action = ArgAction::SetTrue, overrides_with = "enable_comments")]
+    no_enable_comments: bool,
 }
 
 #[inline]
@@ -576,6 +586,7 @@ fn normalize_boolean_args(args: impl IntoIterator<Item = OsString>) -> Vec<OsStr
             "--circular" => Some(("--circular", "--no-circular")),
             "--progress" => Some(("--progress", "--no-progress")),
             "-T" | "--transform" => Some(("--transform", "--no-transform")),
+            "--enable-comments" => Some(("--enable-comments", "--no-enable-comments")),
             _ => None,
         };
         let Some((enable, disable)) = names else {
@@ -728,6 +739,12 @@ where
     );
     let group_by_package = args.group_by_package || config.group_by_package.unwrap_or(false);
     let transform = resolve_bool_flag(args.transform, args.no_transform, config.transform, false);
+    let enable_comments = resolve_bool_flag(
+        args.enable_comments,
+        args.no_enable_comments,
+        config.enable_comments,
+        false,
+    );
     let symbol = args.symbol || config.symbol.unwrap_or(false);
 
     let skip_dynamic_imports = args
@@ -796,40 +813,25 @@ where
         },
     };
 
-    let default_extensions = vec![
-        ".ts".to_string(),
-        ".tsx".to_string(),
-        ".mjs".to_string(),
-        ".js".to_string(),
-        ".jsx".to_string(),
-        ".json".to_string(),
-    ];
     let mut extensions = if let Some(ext_str) = &args.extensions {
         let raw: Vec<String> = ext_str.split(',').map(String::from).collect();
         normalize_ext_list(&raw)
     } else if let Some(ext_cfg) = config.extensions.clone() {
         normalize_ext_list(&ext_cfg.into_comma_vec())
     } else {
-        default_extensions
+        default_extensions()
     };
     if !extensions.contains(&String::new()) {
         extensions.insert(0, String::new());
     }
 
-    let default_js = vec![
-        ".ts".to_string(),
-        ".tsx".to_string(),
-        ".mjs".to_string(),
-        ".js".to_string(),
-        ".jsx".to_string(),
-    ];
     let js = if let Some(js_str) = &args.js {
         let raw: Vec<String> = js_str.split(',').map(String::from).collect();
         normalize_ext_list(&raw)
     } else if let Some(js_cfg) = config.js.clone() {
         normalize_ext_list(&js_cfg.into_comma_vec())
     } else {
-        default_js
+        default_js_extensions()
     };
 
     let include_str = args
@@ -876,6 +878,7 @@ where
         transform,
         symbol,
         skip_dynamic_imports: skip_dynamic_imports.as_deref() == Some("tree"),
+        enable_comments,
         is_module: IsModule::Unknown,
         progress: None,
         on_progress: None,
