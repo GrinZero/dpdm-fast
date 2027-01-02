@@ -2,7 +2,9 @@ use clap::{ArgAction, CommandFactory, Parser};
 use colored::Colorize;
 use crate::config::{load_config, Config};
 use crate::parser::consts::DependencyKind;
-use crate::parser::parser::{glob_files, try_parse_dependency_tree_sync};
+use crate::parser::parser::{
+    try_glob_files, try_parse_dependency_tree_sync, GlobError, GlobOutput,
+};
 use crate::parser::types::{DependencyTree, IsModule, ParseOptions, Progress, SymbolTree};
 use crate::utils;
 use crate::utils::fs_cache::{EntryKind, FsCache};
@@ -439,55 +441,53 @@ fn never_match_regex() -> Regex {
     Regex::new("a^").unwrap()
 }
 
-fn fast_glob_unused(pattern: &str, cwd: &Path, fs_cache: &FsCache) -> Vec<PathBuf> {
+fn fast_glob_unused(
+    pattern: &str,
+    cwd: &Path,
+    fs_cache: &FsCache,
+) -> Result<GlobOutput, GlobError> {
     let normalized = normalize_slashes(pattern);
     if let Some((prefix_raw, suffix_raw)) = normalized.split_once("/**/") {
         if !prefix_raw.contains('*')
             && !prefix_raw.contains('?')
             && !prefix_raw.contains('[')
+            && !prefix_raw.contains('{')
+            && !prefix_raw.contains('}')
             && !suffix_raw.contains('/')
             && !suffix_raw.contains('?')
             && !suffix_raw.contains('[')
+            && !suffix_raw.contains('{')
+            && !suffix_raw.contains('}')
         {
             if let Some(ext_filter) = suffix_raw.strip_prefix('*') {
-                let base_dir = if Path::new(prefix_raw).is_absolute() {
-                    PathBuf::from(prefix_raw)
-                } else {
-                    join_paths(&[cwd, Path::new(prefix_raw)])
-                };
-                if fs_cache.is_dir(&base_dir) {
-                    let mut out = Vec::new();
-                    let mut stack = vec![base_dir];
-                    while let Some(dir) = stack.pop() {
-                        let Some(entries) = fs_cache.get_dir(&dir) else {
-                            continue;
-                        };
-                        let canon_dir = entries.canonical_dir(&dir).unwrap_or(&dir);
-                        for (name, &kind) in &entries.entries {
-                            let Some(name_str) = name.to_str() else {
+                if ext_filter.is_empty() || ext_filter == ".*" || !ext_filter.contains('*') {
+                    let base_dir = if Path::new(prefix_raw).is_absolute() {
+                        PathBuf::from(prefix_raw)
+                    } else {
+                        join_paths(&[cwd, Path::new(prefix_raw)])
+                    };
+                    if fs_cache.is_dir(&base_dir) {
+                        let mut out = Vec::new();
+                        let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+                        visited_dirs.insert(fs_cache.canonicalize(&base_dir));
+                        let mut stack = vec![base_dir];
+                        while let Some(dir) = stack.pop() {
+                            let Some(entries) = fs_cache.get_dir(&dir) else {
                                 continue;
                             };
-                            match kind {
-                                EntryKind::Dir => {
-                                    stack.push(dir.join(name));
-                                }
-                                EntryKind::File => {
-                                    let matched = if ext_filter.is_empty() {
-                                        true
-                                    } else if ext_filter == ".*" {
-                                        name_str.contains('.')
-                                    } else {
-                                        name_str.ends_with(ext_filter)
-                                    };
-                                    if matched {
-                                        out.push(canon_dir.join(name));
+                            let canon_dir = entries.canonical_dir(&dir).unwrap_or(&dir);
+                            for (name, &kind) in &entries.entries {
+                                let Some(name_str) = name.to_str() else {
+                                    continue;
+                                };
+                                match kind {
+                                    EntryKind::Dir => {
+                                        let canon_sub = canon_dir.join(name);
+                                        if visited_dirs.insert(canon_sub) {
+                                            stack.push(dir.join(name));
+                                        }
                                     }
-                                }
-                                EntryKind::Symlink => {
-                                    let full = dir.join(name);
-                                    if fs_cache.is_dir(&full) {
-                                        stack.push(full);
-                                    } else if fs_cache.is_file(&full) {
+                                    EntryKind::File => {
                                         let matched = if ext_filter.is_empty() {
                                             true
                                         } else if ext_filter == ".*" {
@@ -496,24 +496,58 @@ fn fast_glob_unused(pattern: &str, cwd: &Path, fs_cache: &FsCache) -> Vec<PathBu
                                             name_str.ends_with(ext_filter)
                                         };
                                         if matched {
-                                            out.push(fs_cache.canonicalize(&full));
+                                            out.push(canon_dir.join(name));
                                         }
                                     }
+                                    EntryKind::Symlink => {
+                                        let full = dir.join(name);
+                                        if fs_cache.is_dir(&full) {
+                                            let canon_sub = fs_cache.canonicalize(&full);
+                                            if visited_dirs.insert(canon_sub) {
+                                                stack.push(full);
+                                            }
+                                        } else if fs_cache.is_file(&full) {
+                                            let matched = if ext_filter.is_empty() {
+                                                true
+                                            } else if ext_filter == ".*" {
+                                                name_str.contains('.')
+                                            } else {
+                                                name_str.ends_with(ext_filter)
+                                            };
+                                            if matched {
+                                                out.push(fs_cache.canonicalize(&full));
+                                            }
+                                        }
+                                    }
+                                    EntryKind::Other => {}
                                 }
-                                EntryKind::Other => {}
                             }
                         }
+                        out.sort_unstable();
+                        out.dedup();
+                        return Ok(GlobOutput {
+                            paths: out,
+                            diagnostics: Vec::new(),
+                        });
                     }
-                    return out;
                 }
             }
         }
     }
 
-    glob_files(pattern, cwd)
+    let glob_out = try_glob_files(pattern, cwd)?;
+    let mut paths: Vec<PathBuf> = glob_out
+        .paths
         .into_iter()
+        .filter(|p| fs_cache.is_file(p))
         .map(|p| fs_cache.canonicalize(&p))
-        .collect()
+        .collect();
+    paths.sort_unstable();
+    paths.dedup();
+    Ok(GlobOutput {
+        paths,
+        diagnostics: glob_out.diagnostics,
+    })
 }
 
 // Upstream dpdm also takes explicit boolean values, such as "--tree false"
@@ -873,6 +907,7 @@ where
     let entries: Vec<String> = parse_res.entries;
     let fs_cache = parse_res.fs_cache;
     let tsconfig_diagnostics = parse_res.tsconfig_diagnostics;
+    let glob_diagnostics = parse_res.glob_diagnostics;
 
     if dependency_tree.is_empty() {
         progress.fail("No entry files were matched.");
@@ -1001,12 +1036,23 @@ where
         for diag in &tsconfig_diagnostics {
             warnings.push(diag.format_warning(&context));
         }
+        for diag in &glob_diagnostics {
+            warnings.push(diag.format_warning(&context));
+        }
         let _ = writeln!(out, "\n{}", "• Warnings".bold().yellow());
         let _ = writeln!(out, "{}", utils::pretty::pretty_warning(&warnings, "  "));
     }
 
     if let Some(detect_unused) = detect_unused_files_from {
-        let all_files = fast_glob_unused(&detect_unused, &cwd_path, &fs_cache);
+        let glob_out = match fast_glob_unused(&detect_unused, &cwd_path, &fs_cache) {
+            Ok(out_res) => out_res,
+            Err(err) => {
+                let _ = out.flush();
+                eprintln!("{}", err);
+                return 1;
+            }
+        };
+        let all_files = glob_out.paths;
         let total_count = all_files.len();
         let mut unused_files: Vec<String> = all_files
             .into_iter()
@@ -1015,7 +1061,26 @@ where
             .collect();
         unused_files.sort_unstable();
         let _ = writeln!(out, "{}", "• Unused files".bold().cyan());
-        if unused_files.is_empty() {
+        for diag in &glob_out.diagnostics {
+            let _ = writeln!(
+                out,
+                "{}",
+                format!("  ⚠️ {}", diag.format_warning(&context)).yellow()
+            );
+        }
+        if total_count == 0 {
+            let _ = writeln!(
+                out,
+                "{}",
+                format!(
+                    "  ⚠️ Warning: pattern \"{}\" matched 0 files in \"{}\". Check the pattern for typos.",
+                    detect_unused,
+                    cwd_path.display()
+                )
+                .bold()
+                .yellow()
+            );
+        } else if unused_files.is_empty() {
             let _ = writeln!(
                 out,
                 "{}",
@@ -1057,4 +1122,96 @@ where
     }
 
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static UNIT_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_test_dir(name: &str) -> PathBuf {
+        let id = UNIT_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "dpdm_cli_unit_{}_{}_{}",
+            name,
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn fast_glob_unused_filters_dirs_and_nonexistent_literals() {
+        let dir = temp_test_dir("filter_fallback");
+        fs::create_dir_all(dir.join("src/nested")).unwrap();
+        fs::write(dir.join("src/a.ts"), "export const a = 1;\n").unwrap();
+        fs::write(dir.join("src/nested/b.ts"), "export const b = 2;\n").unwrap();
+
+        let fs_cache = FsCache::new();
+
+        // Fallback glob `src/*` must not return `src/nested` directory
+        let star = fast_glob_unused("src/*", &dir, &fs_cache).unwrap();
+        assert_eq!(star.paths.len(), 1);
+        assert!(star.paths[0].ends_with("a.ts"));
+
+        // Non-existent literal path must not be reported as an unused file
+        let missing = fast_glob_unused("src/does-not-exist.ts", &dir, &fs_cache).unwrap();
+        assert!(missing.paths.is_empty());
+
+        // Existing directory literal must not be reported as an unused file
+        let dir_lit = fast_glob_unused("src/nested", &dir, &fs_cache).unwrap();
+        assert!(dir_lit.paths.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fast_glob_unused_errors_on_invalid_glob_and_brace_overflow() {
+        let dir = temp_test_dir("invalid_and_brace");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/a.ts"), "export const a = 1;\n").unwrap();
+
+        let fs_cache = FsCache::new();
+
+        let invalid = fast_glob_unused("src/[bad", &dir, &fs_cache).unwrap_err();
+        assert!(matches!(invalid, GlobError::InvalidPattern { .. }));
+        assert!(invalid.to_string().contains("src/[bad"));
+
+        // 2^11 = 2048 > 1024 brace expansions
+        let overflow_pat = "src/**/*.{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}.ts";
+        let overflow = fast_glob_unused(overflow_pat, &dir, &fs_cache).unwrap_err();
+        assert!(matches!(
+            overflow,
+            GlobError::BraceExpansionLimit { limit: 1024, .. }
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fast_glob_unused_terminates_on_symlink_directory_cycle() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_test_dir("symlink_cycle");
+        fs::create_dir_all(dir.join("src/sub")).unwrap();
+        fs::write(dir.join("src/index.ts"), "export const a = 1;\n").unwrap();
+        fs::write(dir.join("src/sub/leaf.ts"), "export const b = 2;\n").unwrap();
+
+        // Create symlink pointing back to ancestor `src` and to `sub`
+        symlink(dir.join("src"), dir.join("src/sub/loop_to_src")).unwrap();
+        symlink(dir.join("src/sub"), dir.join("src/alias_sub")).unwrap();
+
+        let fs_cache = FsCache::new();
+        let res = fast_glob_unused("src/**/*.ts", &dir, &fs_cache).unwrap();
+        assert_eq!(res.paths.len(), 2, "unexpected files: {:?}", res.paths);
+        assert!(res.paths.iter().any(|p| p.ends_with("index.ts")));
+        assert!(res.paths.iter().any(|p| p.ends_with("leaf.ts")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
