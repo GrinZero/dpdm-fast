@@ -306,6 +306,41 @@ fn detect_unused_fallback_terminates_on_branching_symlink_cycle() {
     assert!(stdout.contains("src/nested/deep.ts"), "got:\n{}", stdout);
 }
 
+#[cfg(unix)]
+#[test]
+fn detect_unused_matches_the_requested_symlink_alias() {
+    use std::os::unix::fs::symlink;
+
+    let dir = temp_project_dir("unused_symlink_alias_matching");
+    fs::create_dir_all(dir.join("target")).unwrap();
+    fs::write(dir.join("target/leaf.ts"), "export const leaf = 4;\n").unwrap();
+    symlink(dir.join("target"), dir.join("src/a-link")).unwrap();
+    symlink(dir.join("target"), dir.join("src/b-link")).unwrap();
+
+    let output = run_dpdm(
+        &[
+            "src/index.ts",
+            "--no-progress",
+            "--no-tree",
+            "--no-warning",
+            "--no-circular",
+            "--detect-unused-files-from",
+            "src/a*/**/*.ts",
+        ],
+        &dir,
+    );
+    let _ = fs::remove_dir_all(&dir);
+
+    assert!(output.status.success(), "{:?}", output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("target/leaf.ts"), "got:\n{}", stdout);
+    assert!(
+        !stdout.contains("matched 0 files"),
+        "matching symlink alias must not be treated as a zero-match pattern; got:\n{}",
+        stdout
+    );
+}
+
 #[test]
 fn default_extensions_parse_mts_cts_cjs_and_detect_cycles() {
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);

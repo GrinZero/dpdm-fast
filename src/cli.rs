@@ -485,10 +485,16 @@ fn never_match_regex() -> Regex {
     Regex::new("a^").unwrap()
 }
 
+enum ScanOp {
+    Enter(PathBuf),
+    Exit(PathBuf),
+}
+
 fn collect_files_recursive(
     base_dir: &Path,
     fs_cache: &FsCache,
     include_file: impl Fn(&OsStr) -> bool,
+    dedup_dirs_globally: bool,
 ) -> GlobOutput {
     let mut out = Vec::new();
     let mut diagnostics = Vec::new();
@@ -500,9 +506,22 @@ fn collect_files_recursive(
     }
 
     let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
-    visited_dirs.insert(fs_cache.canonicalize(base_dir));
-    let mut stack = vec![base_dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    let mut stack = vec![ScanOp::Enter(base_dir.to_path_buf())];
+    while let Some(op) = stack.pop() {
+        let dir = match op {
+            ScanOp::Exit(canon_dir) => {
+                visited_dirs.remove(&canon_dir);
+                continue;
+            }
+            ScanOp::Enter(dir) => dir,
+        };
+        let canon_dir = fs_cache.canonicalize(&dir);
+        if !visited_dirs.insert(canon_dir.clone()) {
+            continue;
+        }
+        if !dedup_dirs_globally {
+            stack.push(ScanOp::Exit(canon_dir));
+        }
         let Some(entries) = fs_cache.get_dir(&dir) else {
             let message = match fs::read_dir(&dir) {
                 Err(err) => err.to_string(),
@@ -514,14 +533,10 @@ fn collect_files_recursive(
             });
             continue;
         };
-        let canon_dir = entries.canonical_dir(&dir).unwrap_or(&dir);
         for (name, &kind) in &entries.entries {
             match kind {
                 EntryKind::Dir => {
-                    let canon_sub = canon_dir.join(name);
-                    if visited_dirs.insert(canon_sub) {
-                        stack.push(dir.join(name));
-                    }
+                    stack.push(ScanOp::Enter(dir.join(name)));
                 }
                 EntryKind::File => {
                     if include_file(name) {
@@ -531,10 +546,7 @@ fn collect_files_recursive(
                 EntryKind::Symlink => {
                     let full = dir.join(name);
                     if fs_cache.is_dir(&full) {
-                        let canon_sub = fs_cache.canonicalize(&full);
-                        if visited_dirs.insert(canon_sub) {
-                            stack.push(full);
-                        }
+                        stack.push(ScanOp::Enter(full));
                     } else if fs_cache.is_file(&full) && include_file(name) {
                         out.push(full);
                     }
@@ -599,7 +611,7 @@ fn try_recursive_glob_files_unused(
     match_options.require_literal_separator = true;
 
     let scan_root = static_glob_prefix(&full_pattern);
-    let collected = collect_files_recursive(&scan_root, fs_cache, |_| true);
+    let collected = collect_files_recursive(&scan_root, fs_cache, |_| true, false);
     let terminal_recursive_only = normalized
         .trim_end_matches('/')
         .split('/')
@@ -710,18 +722,23 @@ fn fast_glob_unused(
                         join_paths(&[cwd, Path::new(prefix_raw)])
                     };
                     if fs_cache.is_dir(&base_dir) {
-                        let collected = collect_files_recursive(&base_dir, fs_cache, |name| {
-                            let Some(name_str) = name.to_str() else {
-                                return false;
-                            };
-                            if ext_filter.is_empty() {
-                                true
-                            } else if ext_filter == ".*" {
-                                name_str.contains('.')
-                            } else {
-                                name_str.ends_with(ext_filter)
-                            }
-                        });
+                        let collected = collect_files_recursive(
+                            &base_dir,
+                            fs_cache,
+                            |name| {
+                                let Some(name_str) = name.to_str() else {
+                                    return false;
+                                };
+                                if ext_filter.is_empty() {
+                                    true
+                                } else if ext_filter == ".*" {
+                                    name_str.contains('.')
+                                } else {
+                                    name_str.ends_with(ext_filter)
+                                }
+                            },
+                            true,
+                        );
                         let mut out: Vec<PathBuf> = collected
                             .paths
                             .into_iter()
@@ -1527,6 +1544,31 @@ mod tests {
         assert!(res.paths.iter().any(|p| p.ends_with("leaf.ts")));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fast_glob_unused_preserves_matching_symlink_alias_paths() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_test_dir("symlink_alias_matching");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("target")).unwrap();
+        fs::write(dir.join("src/index.ts"), "export const a = 1;\n").unwrap();
+        fs::write(dir.join("target/leaf.ts"), "export const b = 2;\n").unwrap();
+        symlink(dir.join("target"), dir.join("src/a-link")).unwrap();
+        symlink(dir.join("target"), dir.join("src/b-link")).unwrap();
+
+        let fs_cache = FsCache::new();
+        let a_res = fast_glob_unused("src/a*/**/*.ts", &dir, &fs_cache).unwrap();
+        let b_res = fast_glob_unused("src/b*/**/*.ts", &dir, &fs_cache).unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(a_res.paths.len(), 1, "unexpected files: {:?}", a_res.paths);
+        assert_eq!(b_res.paths.len(), 1, "unexpected files: {:?}", b_res.paths);
+        assert!(a_res.paths[0].ends_with("leaf.ts"));
+        assert!(b_res.paths[0].ends_with("leaf.ts"));
     }
 
     fn norm(args: &[&str]) -> Vec<String> {
